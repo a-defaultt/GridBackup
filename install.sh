@@ -197,6 +197,10 @@ ln -sf /etc/resticprofile/scripts/restore.sh /usr/local/bin/agent-restore
 chmod +x /etc/resticprofile/scripts/restore.sh
 echo "  ✓ agent-restore global alias → /etc/resticprofile/scripts/restore.sh"
 
+# Unified CLI — one command for backup and restore (auto-inits repositories)
+install -m 0755 config/scripts/gridbackup /usr/local/bin/gridbackup
+echo "  ✓ gridbackup CLI installed → /usr/local/bin/gridbackup"
+
 # Log rotation for the recovery engine log
 cat << 'EOF' > /etc/logrotate.d/gridbackup
 /var/log/gridbackup/*.log {
@@ -415,20 +419,15 @@ echo "╚═══════════════════════�
 echo ""
 echo "  Next steps:"
 echo ""
-echo "  1. Edit /etc/resticprofile/.env and populate all secret values."
+echo "  1. Edit /etc/resticprofile/.env and populate all secret values"
+echo "     (skip if already done)."
 echo ""
-echo "  2. Initialise the backup repositories (run once per deployment,"
-echo "     for 'local' and each enabled remote: cloud / seafile / gdrive):"
-echo "       resticprofile --config /etc/resticprofile/profiles.yaml --name local init"
-echo "       resticprofile --config /etc/resticprofile/profiles.yaml --name <remote> init"
+echo "  2. Back up now — repositories are initialised automatically:"
+echo "       sudo gridbackup backup"
 echo ""
-echo "  3. Verify the schedule:"
-echo "       systemctl list-timers --all | grep resticprofile"
+echo "  3. Restore anything, any time:"
+echo "       sudo gridbackup restore"
 echo ""
-echo "  4. Trigger a manual test run:"
-echo "       systemctl start resticprofile-backup@local.service"
-echo "       journalctl -u resticprofile-backup@local.service -f"
-echo ""
-echo "  5. Run the interactive disaster recovery wizard:"
-echo "       sudo agent-restore"
+echo "  Everything else:  sudo gridbackup status | snapshots | check | drill"
+echo "  Scheduled runs:   systemctl list-timers --all | grep resticprofile"
 echo ""

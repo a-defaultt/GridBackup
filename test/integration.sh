@@ -106,9 +106,12 @@ sleep 1
 # 2. Fixtures: MinIO + labelled databases with seed data
 # -----------------------------------------------------------------------------
 say "Starting fixtures (MinIO, postgres, mariadb)"
-docker run -d --name itest-minio -p 19000:9000 \
+# MinIO uses host networking on loopback: bridge-published ports can be
+# blackholed when a VPN (e.g. Tailscale subnet routes) claims the docker
+# subnets. Loopback traffic never leaves the host routing table.
+docker run -d --name itest-minio --network host \
     -e MINIO_ROOT_USER=itestkey -e MINIO_ROOT_PASSWORD=itestsecret123 \
-    minio/minio server /data >/dev/null
+    minio/minio server --address "127.0.0.1:19000" /data >/dev/null
 docker run -d --name itest-pg --label backup.db=postgres \
     -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
 docker run -d --name itest-maria --label backup.db=mariadb \
@@ -120,8 +123,9 @@ done
 for _ in $(seq 1 45); do
     docker exec itest-maria mariadb -uroot -ptest -N -e "SELECT 1" >/dev/null 2>&1 && break; sleep 2
 done
-curl -fsS --retry 10 --retry-delay 2 --retry-all-errors \
-    http://127.0.0.1:19000/minio/health/live >/dev/null
+MINIO_URL="http://127.0.0.1:19000"
+curl -fsS --max-time 3 --retry 10 --retry-delay 2 --retry-all-errors \
+    "${MINIO_URL}/minio/health/live" >/dev/null
 
 docker exec itest-pg psql -U postgres -c "CREATE DATABASE appdb;" >/dev/null
 docker exec itest-pg psql -U postgres -d appdb \
@@ -179,7 +183,7 @@ profiles:
 
   cloud:
     inherit: "base"
-    repository: "s3:http://127.0.0.1:19000/itest-bucket"
+    repository: "s3:${MINIO_URL}/itest-bucket"
 EOF
 
 RP="resticprofile --config $WORK/profiles.yaml"
@@ -261,6 +265,28 @@ fi
 assert "failure ping (/hc/fail) received" grep -q "GET /hc/fail\$" "$WEBHOOK_LOG"
 assert "failure notification received" grep -q "POST /ntfy" "$WEBHOOK_LOG"
 assert "no success ping on failure" bash -c '! grep -qE "GET /hc$" "$1"' _ "$WEBHOOK_LOG"
+
+# -----------------------------------------------------------------------------
+# 8. One-command wrapper (gridbackup backup: auto-init + backup)
+# -----------------------------------------------------------------------------
+say "Test 5: gridbackup one-command wrapper"
+# Restore a sane disk gate (Test 4 broke it on purpose) and point the local
+# profile at a repository that does NOT exist yet — the wrapper must create it.
+sed -i 's/^MIN_FREE_DISK_PERCENT=.*/MIN_FREE_DISK_PERCENT="5"/' "$WORK/test.env"
+sed -i "s|^LOCAL_REPO_PATH=.*|LOCAL_REPO_PATH=\"$WORK/repo2\"|" "$WORK/test.env"
+
+if GRIDBACKUP_CONFIG="$WORK/profiles.yaml" GRIDBACKUP_ENV="$WORK/test.env" \
+   GRIDBACKUP_LOCK="$WORK/lock" MIN_FREE_DISK_PERCENT=5 \
+   bash "$REPO_DIR/config/scripts/gridbackup" backup local > "$WORK/wrapper.log" 2>&1; then
+    ok "gridbackup backup exits 0 on a brand-new repository"
+else
+    bad "gridbackup backup exits 0 on a brand-new repository (see $WORK/wrapper.log)"
+    tail -20 "$WORK/wrapper.log"
+fi
+assert "wrapper auto-initialised the repository" grep -q "not initialised yet" "$WORK/wrapper.log"
+WRAP_COUNT=$(LOCAL_REPO_PATH="$WORK/repo2" resticprofile --quiet \
+    --config "$WORK/profiles.yaml" --name local snapshots --json 2>/dev/null | jq 'length')
+assert "wrapper backup produced a snapshot" [ "$WRAP_COUNT" = "1" ]
 
 # -----------------------------------------------------------------------------
 # Summary

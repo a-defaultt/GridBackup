@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# =============================================================================
+# gridbackup — Unified GridBackup CLI
+# =============================================================================
+# One command for the whole lifecycle. Repositories are initialised
+# automatically on first use — no separate init step.
+#
+#   gridbackup backup [profile]   Back up now (default: every enabled profile)
+#   gridbackup restore [...]      Interactive recovery wizard
+#                                 (accepts --file <dump.sql> and --drill)
+#   gridbackup snapshots [profile]  List snapshots (default: all enabled)
+#   gridbackup check [profile]      Verify repository integrity
+#   gridbackup drill              Non-interactive restore verification
+#   gridbackup status             Timers, last runs, snapshot counts
+#   gridbackup version            Agent version
+#
+# Profiles: local (always) + cloud / seafile / gdrive when configured in .env.
+# All backup/check runs share the host-wide lock with the scheduled timers.
+# =============================================================================
+set -euo pipefail
+
+RP_BIN="${GRIDBACKUP_RP:-$(command -v resticprofile || echo /usr/local/bin/resticprofile)}"
+RP_CONFIG="${GRIDBACKUP_CONFIG:-/etc/resticprofile/profiles.yaml}"
+ENV_FILE="${GRIDBACKUP_ENV:-/etc/resticprofile/.env}"
+RESTORE_SH="${GRIDBACKUP_RESTORE:-/etc/resticprofile/scripts/restore.sh}"
+LOCK_FILE="${GRIDBACKUP_LOCK:-/run/gridbackup.lock}"
+VERSION_FILE="/etc/resticprofile/VERSION"
+
+usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+require_root() {
+    # Test harnesses override GRIDBACKUP_CONFIG and run unprivileged.
+    if [ "$EUID" -ne 0 ] && [ -z "${GRIDBACKUP_CONFIG:-}" ]; then
+        die "gridbackup requires root (use: sudo gridbackup $*)"
+    fi
+}
+
+load_env() {
+    if [ -f "$ENV_FILE" ]; then
+        set -a
+        # shellcheck disable=SC1090
+        source "$ENV_FILE"
+        set +a
+    fi
+}
+
+# Profiles whose destinations are configured. Mirrors install.sh gating.
+enabled_profiles() {
+    echo "local"
+    [ -n "${REMOTE_S3_REPO:-}" ] && echo "cloud"
+    if [ "${ENABLE_SEAFILE:-}" = "true" ] \
+        || { [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; }; then
+        echo "seafile"
+    fi
+    if [ "${ENABLE_GDRIVE:-}" = "true" ] \
+        || { [ -z "${ENABLE_GDRIVE:-}" ] && [ -n "${GDRIVE_REMOTE:-}" ]; }; then
+        echo "gdrive"
+    fi
+    true
+}
+
+valid_profile() {
+    enabled_profiles | grep -qx "$1" \
+        || die "profile '$1' is not enabled (enabled: $(enabled_profiles | tr '\n' ' '))"
+}
+
+rp() { "$RP_BIN" --config "$RP_CONFIG" "$@"; }
+
+locked_rp() { flock "$LOCK_FILE" "$RP_BIN" --config "$RP_CONFIG" "$@"; }
+
+repo_ready() { rp --quiet --name "$1" snapshots >/dev/null 2>&1; }
+
+ensure_init() {
+    local profile="$1"
+    repo_ready "$profile" && return 0
+    echo ">> Repository for [$profile] not initialised yet — initialising..."
+    if ! locked_rp --name "$profile" init; then
+        die "could not initialise the [$profile] repository — check its \
+destination configuration (for rclone remotes: 'rclone lsd <remote>:')"
+    fi
+}
+
+cmd_backup() {
+    local profiles="${1:-}" rc=0 p
+    [ -n "$profiles" ] && valid_profile "$profiles"
+    for p in ${profiles:-$(enabled_profiles)}; do
+        echo ""
+        echo "=== GridBackup: backing up profile [$p] ==="
+        ensure_init "$p"
+        if locked_rp --name "$p" backup; then
+            echo "=== [$p] backup complete ==="
+        else
+            echo "=== [$p] backup FAILED ===" >&2
+            rc=1
+        fi
+    done
+    return "$rc"
+}
+
+cmd_snapshots() {
+    local profiles="${1:-}" p
+    [ -n "$profiles" ] && valid_profile "$profiles"
+    for p in ${profiles:-$(enabled_profiles)}; do
+        echo ""
+        echo "=== Snapshots: [$p] ==="
+        rp --name "$p" snapshots || echo "(repository not initialised or unreachable)"
+    done
+}
+
+cmd_check() {
+    local profiles="${1:-}" rc=0 p
+    [ -n "$profiles" ] && valid_profile "$profiles"
+    for p in ${profiles:-$(enabled_profiles)}; do
+        echo ""
+        echo "=== Integrity check: [$p] ==="
+        locked_rp --name "$p" check || rc=1
+    done
+    return "$rc"
+}
+
+cmd_status() {
+    echo "GridBackup $(cat "$VERSION_FILE" 2>/dev/null || echo dev)"
+    echo ""
+    echo "--- Enabled profiles:"
+    enabled_profiles | sed 's/^/  - /'
+    echo ""
+    echo "--- Timers:"
+    systemctl list-timers --all 2>/dev/null \
+        | grep -E 'resticprofile|gridbackup' || echo "  (no timers found — run install.sh)"
+    echo ""
+    echo "--- Snapshot counts:"
+    local p count
+    for p in $(enabled_profiles); do
+        count=$(rp --quiet --name "$p" snapshots --json 2>/dev/null | jq 'length' 2>/dev/null || echo "?")
+        echo "  $p: $count"
+    done
+    echo ""
+    echo "--- Last backup runs (journal):"
+    journalctl -u 'resticprofile-backup@*.service' -n 5 --no-pager -o short 2>/dev/null \
+        || echo "  (journal unavailable)"
+}
+
+# --- Entry point --------------------------------------------------------------
+CMD="${1:-}"
+[ $# -gt 0 ] && shift
+
+case "$CMD" in
+    backup)
+        require_root backup; load_env
+        cmd_backup "${1:-}"
+        ;;
+    restore)
+        require_root restore; load_env
+        exec "$RESTORE_SH" "$@"
+        ;;
+    drill)
+        require_root drill; load_env
+        exec "$RESTORE_SH" --drill
+        ;;
+    snapshots)
+        require_root snapshots; load_env
+        cmd_snapshots "${1:-}"
+        ;;
+    check)
+        require_root check; load_env
+        cmd_check "${1:-}"
+        ;;
+    status)
+        require_root status; load_env
+        cmd_status
+        ;;
+    version)
+        cat "$VERSION_FILE" 2>/dev/null || echo dev
+        ;;
+    help|-h|--help|"")
+        usage
+        ;;
+    *)
+        usage
+        die "unknown command: $CMD"
+        ;;
+esac

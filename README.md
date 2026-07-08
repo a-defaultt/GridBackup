@@ -243,22 +243,35 @@ The installer will:
 - Generate systemd backup + integrity-check units and enable the timers
 - Enable the gdrive timer only if you opted in via `.env`
 
-### Step 4 — Initialise the repositories
-
-> **Run these exactly once** per deployment. Thanks to the profile-level
-> `env-file`, manual commands load `.env` automatically.
+### Step 4 — Back up
 
 ```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name local init
-resticprofile --config /etc/resticprofile/profiles.yaml --name cloud init
+sudo gridbackup backup
 ```
 
-### Step 5 — Run a smoke test
+That's it. Repositories are **initialised automatically on first use** — no
+separate init step. Every enabled profile (local + configured remotes) is
+backed up in sequence, serialised behind the same lock as the scheduled runs.
+
+### Restoring is one command too
 
 ```bash
-systemctl start resticprofile-backup@local.service
-journalctl -u resticprofile-backup@local.service -f
+sudo gridbackup restore                              # guided wizard
+sudo gridbackup restore --file /path/to/db.pg.sql    # direct SQL reinsertion
+sudo gridbackup drill                                # prove restorability
 ```
+
+### The full CLI
+
+| Command | Purpose |
+|---|---|
+| `gridbackup backup [profile]` | Back up now (default: all enabled profiles; auto-init) |
+| `gridbackup restore [...]` | Recovery wizard / `--file` / `--drill` |
+| `gridbackup snapshots [profile]` | List snapshots |
+| `gridbackup check [profile]` | Verify repository integrity |
+| `gridbackup drill` | Non-interactive restore verification |
+| `gridbackup status` | Enabled profiles, timers, snapshot counts, last runs |
+| `gridbackup version` | Agent version |
 
 ---
 
@@ -522,18 +535,17 @@ Alert on `time() - gridbackup_last_run_timestamp_seconds > 90000` or
 
 ## 12. Operational Runbook
 
-### Initialise repositories
-
-```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name local init
-resticprofile --config /etc/resticprofile/profiles.yaml --name cloud init
-```
+Day-to-day operations are covered by the unified CLI (`gridbackup backup`,
+`gridbackup restore`, `gridbackup status`, …). The commands below are the
+lower-level equivalents for advanced use.
 
 ### Trigger a manual backup
 
 ```bash
+sudo gridbackup backup            # all enabled profiles, auto-init included
+sudo gridbackup backup local      # one profile
+# systemd equivalent:
 systemctl start resticprofile-backup@local.service
-systemctl start resticprofile-backup@cloud.service
 ```
 
 ### View logs

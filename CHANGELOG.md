@@ -43,6 +43,14 @@ First audited, enterprise-hardened release.
   with word boundaries (no more exporter false positives).
 
 ### Added
+- **Unified `gridbackup` CLI** — the whole lifecycle in one command:
+  `gridbackup backup` (all enabled profiles, repositories auto-initialised
+  on first use), `gridbackup restore` (wizard / `--file` / `--drill`),
+  plus `snapshots`, `check`, `drill`, `status`, `version`.
+- **Opt-in Seafile destination** (rclone-backed, daily 04:30) for
+  company-hosted Seafile servers, with monthly structural checks. All
+  remote destinations (S3, Seafile, Google Drive) are now gated by their
+  `.env` configuration — unconfigured remotes get no timers.
 - Checksum verification of restic/resticprofile downloads; in-place
   upgrades; architecture auto-detection.
 - Host-wide flock serialisation of all GridBackup jobs (kills the

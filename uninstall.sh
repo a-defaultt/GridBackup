@@ -51,6 +51,7 @@ rm -f /etc/systemd/system/gridbackup-drill.timer
 
 echo "--- Removing global binary aliases..."
 rm -f /usr/local/bin/agent-restore
+rm -f /usr/local/bin/gridbackup
 
 echo "--- Removing logrotate policy..."
 rm -f /etc/logrotate.d/gridbackup
