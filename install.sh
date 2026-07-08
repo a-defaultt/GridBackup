@@ -57,22 +57,30 @@ if [ -f /etc/resticprofile/.env ]; then
 elif [ -f .env ]; then
     EFFECTIVE_ENV=".env"
 fi
+# Remote destinations are opt-in: a timer is only enabled when its remote is
+# configured. Opt in explicitly (ENABLE_X=true) or implicitly by setting the
+# remote — an explicit ENABLE_X=false always wins.
 GDRIVE_ENABLED=false
+SEAFILE_ENABLED=false
+CLOUD_ENABLED=false
 if [ -n "$EFFECTIVE_ENV" ]; then
-    GDRIVE_VERDICT=$(
+    GATE_VERDICTS=$(
         set -a
         # shellcheck disable=SC1090
         . "$EFFECTIVE_ENV" >/dev/null 2>&1 || true
         set +a
-        # Opt in explicitly, or implicitly by configuring a remote —
-        # an explicit ENABLE_GDRIVE=false always wins.
-        if [ "${ENABLE_GDRIVE:-}" = "true" ]; then
-            echo enabled
-        elif [ -z "${ENABLE_GDRIVE:-}" ] && [ -n "${GDRIVE_REMOTE:-}" ]; then
-            echo enabled
+        if [ "${ENABLE_GDRIVE:-}" = "true" ]; then echo gdrive
+        elif [ -z "${ENABLE_GDRIVE:-}" ] && [ -n "${GDRIVE_REMOTE:-}" ]; then echo gdrive
         fi
+        if [ "${ENABLE_SEAFILE:-}" = "true" ]; then echo seafile
+        elif [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; then echo seafile
+        fi
+        if [ -n "${REMOTE_S3_REPO:-}" ]; then echo cloud; fi
+        true
     )
-    [ "$GDRIVE_VERDICT" = "enabled" ] && GDRIVE_ENABLED=true
+    grep -qx gdrive  <<< "$GATE_VERDICTS" && GDRIVE_ENABLED=true
+    grep -qx seafile <<< "$GATE_VERDICTS" && SEAFILE_ENABLED=true
+    grep -qx cloud   <<< "$GATE_VERDICTS" && CLOUD_ENABLED=true
 fi
 
 case "$(uname -m)" in
@@ -86,7 +94,7 @@ esac
 echo "  ✓ architecture: $ARCH"
 
 DEPENDENCIES=(curl jq docker sed grep awk bzip2 flock sha256sum tar)
-$GDRIVE_ENABLED && DEPENDENCIES+=(rclone)
+{ $GDRIVE_ENABLED || $SEAFILE_ENABLED; } && DEPENDENCIES+=(rclone)
 
 for CMD in "${DEPENDENCIES[@]}"; do
     if ! command -v "$CMD" &>/dev/null; then
@@ -327,29 +335,34 @@ WantedBy=timers.target
 UNITEOF
 }
 
-# Backup timers:
-#   local  — Daily at 02:00 local time (fast on-disk snapshot)
-#   cloud  — Daily at 04:00 local time (S3 upload; serialised behind local)
-#   gdrive — Daily at 05:00 local time (opt-in)
+# Backup timers (all serialised behind the shared flock):
+#   local   — Daily at 02:00 local time (fast on-disk snapshot)
+#   cloud   — Daily at 04:00 local time (S3 upload, opt-in)
+#   seafile — Daily at 04:30 local time (Seafile via rclone, opt-in)
+#   gdrive  — Daily at 05:00 local time (Google Drive via rclone, opt-in)
 write_timer /etc/systemd/system/resticprofile-backup@local.timer \
-    "GridBackup Schedule (local)"  "*-*-* 02:00:00"
+    "GridBackup Schedule (local)"   "*-*-* 02:00:00"
 write_timer /etc/systemd/system/resticprofile-backup@cloud.timer \
-    "GridBackup Schedule (cloud)"  "*-*-* 04:00:00"
+    "GridBackup Schedule (cloud)"   "*-*-* 04:00:00"
+write_timer /etc/systemd/system/resticprofile-backup@seafile.timer \
+    "GridBackup Schedule (seafile)" "*-*-* 04:30:00"
 write_timer /etc/systemd/system/resticprofile-backup@gdrive.timer \
-    "GridBackup Schedule (gdrive)" "*-*-* 05:00:00"
+    "GridBackup Schedule (gdrive)"  "*-*-* 05:00:00"
 
-# Integrity-check timers: weekly for local, monthly for cloud
+# Integrity-check timers: weekly for local, monthly for the remotes
 write_timer /etc/systemd/system/resticprofile-check@local.timer \
     "GridBackup Integrity Check (local)" "Sun *-*-* 06:00:00"
 write_timer /etc/systemd/system/resticprofile-check@cloud.timer \
     "GridBackup Integrity Check (cloud)" "*-*-01 06:30:00"
+write_timer /etc/systemd/system/resticprofile-check@seafile.timer \
+    "GridBackup Integrity Check (seafile)" "*-*-01 06:45:00"
 
 # Restore drill: monthly, mid-month to stay clear of retention windows
 write_timer /etc/systemd/system/gridbackup-drill.timer \
     "GridBackup Restore Drill" "*-*-15 07:00:00"
 
-echo "  ✓ backup timers written (local 02:00, cloud 04:00, gdrive 05:00)"
-echo "  ✓ check timers written (local weekly Sun 06:00, cloud monthly 06:30)"
+echo "  ✓ backup timers written (local 02:00, cloud 04:00, seafile 04:30, gdrive 05:00)"
+echo "  ✓ check timers written (local weekly Sun 06:00, remotes monthly)"
 echo "  ✓ drill timer written (monthly 15th 07:00)"
 
 systemctl daemon-reload
@@ -364,10 +377,26 @@ enable_timer()  { systemctl enable --now "$1" >/dev/null 2>&1; echo "  ✓ $1 �
 disable_timer() { systemctl disable --now "$1" >/dev/null 2>&1 || true; }
 
 enable_timer resticprofile-backup@local.timer
-enable_timer resticprofile-backup@cloud.timer
 enable_timer resticprofile-check@local.timer
-enable_timer resticprofile-check@cloud.timer
 enable_timer gridbackup-drill.timer
+
+if $CLOUD_ENABLED; then
+    enable_timer resticprofile-backup@cloud.timer
+    enable_timer resticprofile-check@cloud.timer
+else
+    disable_timer resticprofile-backup@cloud.timer
+    disable_timer resticprofile-check@cloud.timer
+    echo "  ○ cloud timers disabled (set REMOTE_S3_REPO in .env to opt in)"
+fi
+
+if $SEAFILE_ENABLED; then
+    enable_timer resticprofile-backup@seafile.timer
+    enable_timer resticprofile-check@seafile.timer
+else
+    disable_timer resticprofile-backup@seafile.timer
+    disable_timer resticprofile-check@seafile.timer
+    echo "  ○ seafile timers disabled (set ENABLE_SEAFILE=true or SEAFILE_REMOTE in .env to opt in)"
+fi
 
 if $GDRIVE_ENABLED; then
     enable_timer resticprofile-backup@gdrive.timer
@@ -388,9 +417,10 @@ echo "  Next steps:"
 echo ""
 echo "  1. Edit /etc/resticprofile/.env and populate all secret values."
 echo ""
-echo "  2. Initialise the backup repositories (run once per deployment):"
+echo "  2. Initialise the backup repositories (run once per deployment,"
+echo "     for 'local' and each enabled remote: cloud / seafile / gdrive):"
 echo "       resticprofile --config /etc/resticprofile/profiles.yaml --name local init"
-echo "       resticprofile --config /etc/resticprofile/profiles.yaml --name cloud init"
+echo "       resticprofile --config /etc/resticprofile/profiles.yaml --name <remote> init"
 echo ""
 echo "  3. Verify the schedule:"
 echo "       systemctl list-timers --all | grep resticprofile"

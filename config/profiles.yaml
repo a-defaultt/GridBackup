@@ -87,6 +87,24 @@ profiles:
     check: {}                # Structural check only (no data egress)
 
   # ---------------------------------------------------------------------------
+  # seafile — Company Seafile via Rclone (opt-in)
+  # Only scheduled when SEAFILE_REMOTE is configured in .env (see install.sh).
+  # Restic encrypts client-side; Seafile only ever stores opaque blobs.
+  # Enable library history (>=90 days) server-side as a deletion-recovery net.
+  # ---------------------------------------------------------------------------
+  seafile:
+    inherit: "base"
+    repository: "rclone:${SEAFILE_REMOTE}:${SEAFILE_PATH}"
+
+    retention:
+      before-backup: false
+      after-backup: true
+      keep-daily: 7
+      keep-weekly: 4
+      keep-monthly: 2
+      prune: true
+
+  # ---------------------------------------------------------------------------
   # gdrive — Google Drive / Generic Cloud via Rclone (opt-in)
   # Only scheduled when GDRIVE_REMOTE is configured in .env (see install.sh).
   # ---------------------------------------------------------------------------

@@ -34,11 +34,12 @@ jobs:
       - name: Render every profile through resticprofile
         run: |
           set -e
-          for profile in local cloud gdrive; do
+          for profile in local cloud seafile gdrive; do
             docker run --rm -v "$PWD/config:/cfg:ro" \
               -e TEMPORARY_DUMP_DIR=/var/tmp/backup_stage \
               -e LOCAL_REPO_PATH=/mnt/backups/repo \
               -e REMOTE_S3_REPO=s3:example/bucket \
+              -e SEAFILE_REMOTE=seafile -e SEAFILE_PATH=gridbackup \
               -e GDRIVE_REMOTE=gdrive -e GDRIVE_PATH=backups \
               creativeprojects/resticprofile \
               --config /cfg/profiles.yaml --name "$profile" show

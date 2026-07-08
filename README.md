@@ -35,8 +35,7 @@ GridBackup provides a complete, automated backup solution for production Linux h
 |---|---|
 | Incremental snapshots | Restic content-addressed storage eliminates redundant data |
 | Database autodiscovery | Dumps PostgreSQL, MySQL, and MariaDB containers **per database** before snapshotting, with dump validation |
-| Dual-destination backup | Local disk (fast recovery) + write-only S3-compatible object store (ransomware protection) |
-| Optional third destination | Google Drive via rclone — opt-in (see [GOOGLE_DRIVE_SETUP.md](GOOGLE_DRIVE_SETUP.md)) |
+| Multi-destination backup | Local disk (fast recovery) + opt-in remotes: S3-compatible object store (write-only credentials), Seafile via rclone, Google Drive via rclone |
 | Automated scheduling | Native systemd timers, serialised host-wide via flock — no overlapping runs |
 | Scheduled integrity checks | Weekly data verification (local), monthly structural check (cloud) |
 | Resource-bounded | Runs inside systemd cgroup limits (CPU 40%, RAM 2 GB) to protect production workloads |
@@ -275,10 +274,11 @@ Lives at `/etc/resticprofile/.env` on the host (mode `600`).
 | `HOST_IDENTIFIER` | ✓ | Hostname or role label included in alert messages |
 | `RESTIC_PASSWORD` | ✓ | Encryption passphrase for all restic repositories. Generate with `openssl rand -base64 48` |
 | `LOCAL_REPO_PATH` | ✓ | Absolute filesystem path for the local restic repository |
-| `REMOTE_S3_REPO` | ✓ | Full restic S3 URI (e.g. `s3:s3.us-east-1.wasabisys.com/my-bucket`) |
-| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | ✓ | **Write-only** S3 credentials (see [Security Model](#3-security-model)) |
+| `REMOTE_S3_REPO` | opt-in | Full restic S3 URI; leave empty to disable the cloud timers |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | with S3 | **Write-only** S3 credentials (see [Security Model](#3-security-model)) |
+| `ENABLE_SEAFILE` / `SEAFILE_REMOTE` / `SEAFILE_PATH` | opt-in | Seafile destination via rclone (see [Seafile remote setup](#seafile-remote-setup)) |
 | `HEALTHCHECKS_IO_URL` | ✓ | Fallback Healthchecks.io ping URL |
-| `HEALTHCHECKS_IO_URL_LOCAL` / `_CLOUD` / `_GDRIVE` | recommended | Per-profile ping URLs — without them, one profile's success ping can mask another profile dying |
+| `HEALTHCHECKS_IO_URL_LOCAL` / `_CLOUD` / `_SEAFILE` / `_GDRIVE` | recommended | Per-profile ping URLs — without them, one profile's success ping can mask another profile dying |
 | `HEALTHCHECKS_IO_URL_DRILL` | optional | Pinged by `agent-restore --drill` |
 | `NOTIFY_WEBHOOK_URL` | ✓ | ntfy.sh topic URL |
 | `MAX_DB_DUMP_DURATION_MINUTES` | ✓ | Timeout per database dump before the backup aborts (default `20`) |
@@ -298,8 +298,36 @@ Lives at `/etc/resticprofile/.env` on the host (mode `600`).
 |---|---|---|---|
 | `base` | — (abstract) | — | Declares sources, excludes, `env-file`, and the backup-scoped hooks |
 | `local` | `local:${LOCAL_REPO_PATH}` | 14 daily / 4 weekly / 12 monthly, prune after backup | 5% read-data integrity check (scheduled weekly) |
-| `cloud` | `${REMOTE_S3_REPO}` | **None on host** — admin-side task | Write-only credentials; structural check monthly |
+| `cloud` | `${REMOTE_S3_REPO}` | **None on host** — admin-side task | Opt-in; write-only credentials; structural check monthly |
+| `seafile` | `rclone:${SEAFILE_REMOTE}:${SEAFILE_PATH}` | 7 daily / 4 weekly / 2 monthly | Opt-in; enable library history (≥90 days) server-side as the deletion-recovery net |
 | `gdrive` | `rclone:${GDRIVE_REMOTE}:${GDRIVE_PATH}` | 7 daily / 4 weekly / 2 monthly | Opt-in via `.env` |
+
+All remote profiles are **opt-in**: the installer only enables a remote's
+timers when its variables are set in `.env`.
+
+#### Seafile remote setup
+
+```bash
+sudo rclone config        # as root — the agent reads /root/.config/rclone/
+#   n) New remote  ->  name: seafile  ->  type: seafile
+#   url: https://your-seafile-server.example.com
+#   user/password: the backup account credentials
+#   library: dedicated backup library (unencrypted; restic encrypts client-side)
+sudo rclone lsd seafile:  # verify connectivity
+```
+
+Then set `ENABLE_SEAFILE="true"`, `SEAFILE_REMOTE="seafile"`, and
+`SEAFILE_PATH` in `.env`, re-run `sudo ./install.sh`, and initialise:
+
+```bash
+resticprofile --config /etc/resticprofile/profiles.yaml --name seafile init
+```
+
+> [!TIP]
+> In Seafile, enable **library history retention (≥90 days)** for the backup
+> library. rclone credentials cannot be made write-only, so the library's
+> version history is what lets you recover the repository if the account is
+> compromised or the repo is deleted by mistake.
 
 The `global` block sets `ionice-class: 2 / ionice-level: 6` and `nice: 10` so backup I/O never starves production workloads.
 
@@ -432,11 +460,13 @@ services:
 |---|---|---|
 | `resticprofile-backup@.service` | Backup template (flock-serialised) | — |
 | `resticprofile-backup@local.timer` | Local backup | Daily 02:00 |
-| `resticprofile-backup@cloud.timer` | Cloud upload | Daily 04:00 |
+| `resticprofile-backup@cloud.timer` | S3 upload (opt-in) | Daily 04:00 |
+| `resticprofile-backup@seafile.timer` | Seafile upload (opt-in) | Daily 04:30 |
 | `resticprofile-backup@gdrive.timer` | Google Drive upload (opt-in) | Daily 05:00 |
 | `resticprofile-check@.service` | Integrity-check template | — |
 | `resticprofile-check@local.timer` | 5% read-data verification | Weekly Sun 06:00 |
-| `resticprofile-check@cloud.timer` | Structural check | Monthly 1st 06:30 |
+| `resticprofile-check@cloud.timer` | Structural check (opt-in) | Monthly 1st 06:30 |
+| `resticprofile-check@seafile.timer` | Structural check (opt-in) | Monthly 1st 06:45 |
 
 All jobs run under `MemoryMax=2G`, `CPUQuota=40%`, and share the
 `/run/gridbackup.lock` flock — a long local run simply delays the cloud run
