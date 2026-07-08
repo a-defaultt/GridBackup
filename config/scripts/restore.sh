@@ -441,7 +441,8 @@ run_interactive_wizard() {
             log "ERROR" "Invalid snapshot ID format."
             exit 2
         fi
-        if ! $RP_BIN --config "$RP_CONFIG" --name "$profile" snapshots --json 2>/dev/null \
+        # --quiet keeps resticprofile's own log lines out of the JSON stream
+        if ! $RP_BIN --quiet --config "$RP_CONFIG" --name "$profile" snapshots --json 2>/dev/null \
                 | jq -e --arg id "$snap_id" \
                   'map(select((.short_id // "" | startswith($id)) or (.id // "" | startswith($id)))) | length > 0' >/dev/null; then
             log "ERROR" "Snapshot [$snap_id] not found in profile [$profile]."

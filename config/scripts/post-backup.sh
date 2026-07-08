@@ -88,7 +88,8 @@ case "$EVENT" in
         write_metrics 1
 
         # Metadata is best-effort: a hiccup here must never fail the hook.
-        SNAPSHOT_ID=$(resticprofile --config "$RP_CONFIG" --name "$PROFILE" \
+        # --quiet keeps resticprofile's own log lines out of the JSON stream.
+        SNAPSHOT_ID=$(resticprofile --quiet --config "$RP_CONFIG" --name "$PROFILE" \
             snapshots --latest 1 --json 2>/dev/null \
             | jq -r '.[0].short_id // "unknown"' 2>/dev/null || echo "unknown")
 

@@ -31,7 +31,8 @@ echo "--- Stopping and disabling all GridBackup timers and services..."
 # so profiles added later (e.g. gdrive) are never left behind.
 shopt -s nullglob
 for UNIT_FILE in /etc/systemd/system/resticprofile-backup@*.timer \
-                 /etc/systemd/system/resticprofile-check@*.timer; do
+                 /etc/systemd/system/resticprofile-check@*.timer \
+                 /etc/systemd/system/gridbackup-drill.timer; do
     UNIT=$(basename "$UNIT_FILE")
     systemctl stop "$UNIT" 2>/dev/null || true
     systemctl disable "$UNIT" 2>/dev/null || true
@@ -45,6 +46,8 @@ rm -f /etc/systemd/system/resticprofile-backup@.timer
 rm -f /etc/systemd/system/resticprofile-backup@*.timer
 rm -f /etc/systemd/system/resticprofile-check@.service
 rm -f /etc/systemd/system/resticprofile-check@*.timer
+rm -f /etc/systemd/system/gridbackup-drill.service
+rm -f /etc/systemd/system/gridbackup-drill.timer
 
 echo "--- Removing global binary aliases..."
 rm -f /usr/local/bin/agent-restore

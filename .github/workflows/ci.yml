@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    name: Shell lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: bash syntax check
+        run: |
+          set -e
+          for f in install.sh uninstall.sh config/scripts/*.sh test/*.sh; do
+            bash -n "$f"
+            echo "syntax OK: $f"
+          done
+
+      - name: shellcheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning install.sh uninstall.sh config/scripts/*.sh test/*.sh
+
+  config-validate:
+    name: Validate resticprofile config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Render every profile through resticprofile
+        run: |
+          set -e
+          for profile in local cloud gdrive; do
+            docker run --rm -v "$PWD/config:/cfg:ro" \
+              -e TEMPORARY_DUMP_DIR=/var/tmp/backup_stage \
+              -e LOCAL_REPO_PATH=/mnt/backups/repo \
+              -e REMOTE_S3_REPO=s3:example/bucket \
+              -e GDRIVE_REMOTE=gdrive -e GDRIVE_PATH=backups \
+              creativeprojects/resticprofile \
+              --config /cfg/profiles.yaml --name "$profile" show
+            echo "profile OK: $profile"
+          done
+
+      - name: Assert hooks are backup-scoped (regression guard)
+        run: |
+          # Profile-root hooks run around EVERY restic command and caused
+          # infinite recursion + DB re-dumps on read-only operations.
+          set -e
+          render=$(docker run --rm -v "$PWD/config:/cfg:ro" \
+            -e TEMPORARY_DUMP_DIR=/tmp -e LOCAL_REPO_PATH=/tmp/repo \
+            -e REMOTE_S3_REPO=s3:example/bucket \
+            -e GDRIVE_REMOTE=g -e GDRIVE_PATH=b \
+            creativeprojects/resticprofile --config /cfg/profiles.yaml --name local show)
+          echo "$render" | awk '/^    backup:/{inb=1} /^    [a-z]/{if(!/^    backup:/)inb=0} inb && /run-before/{found=1} END{exit !found}'
+          echo "hooks correctly scoped to the backup section"
+
+  integration:
+    name: Integration test (restic + MinIO + Postgres + MariaDB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run end-to-end pipeline test
+        run: bash test/integration.sh

@@ -175,6 +175,7 @@ cp -f config/profiles.yaml  /etc/resticprofile/profiles.yaml
 cp -f config/excludes        /etc/resticprofile/excludes
 cp -f config/scripts/*.sh    /etc/resticprofile/scripts/
 chmod +x /etc/resticprofile/scripts/*.sh
+[ -f VERSION ] && cp -f VERSION /etc/resticprofile/VERSION
 
 # Lock down config directory so only root can read secrets
 chmod 750 /etc/resticprofile
@@ -283,8 +284,31 @@ User=root
 Restart=no
 EOF
 
+# --- Restore drill service ---------------------------------------------------
+# Monthly non-interactive proof that backups actually restore.
+cat << EOF > /etc/systemd/system/gridbackup-drill.service
+[Unit]
+Description=GridBackup Restore Drill (non-interactive verification)
+Documentation=https://github.com/a-defaultt/GridBackup
+After=network-online.target docker.service
+Wants=network-online.target docker.service
+
+[Service]
+Type=oneshot
+MemoryMax=2G
+CPUQuota=40%
+EnvironmentFile=-/etc/resticprofile/.env
+ExecStart=/usr/bin/flock ${LOCK_FILE} /etc/resticprofile/scripts/restore.sh --drill
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=gridbackup-drill
+User=root
+Restart=no
+EOF
+
 echo "  ✓ resticprofile-backup@.service"
 echo "  ✓ resticprofile-check@.service"
+echo "  ✓ gridbackup-drill.service"
 
 # write_timer <unit-file> <description> <schedule>
 write_timer() {
@@ -320,8 +344,13 @@ write_timer /etc/systemd/system/resticprofile-check@local.timer \
 write_timer /etc/systemd/system/resticprofile-check@cloud.timer \
     "GridBackup Integrity Check (cloud)" "*-*-01 06:30:00"
 
+# Restore drill: monthly, mid-month to stay clear of retention windows
+write_timer /etc/systemd/system/gridbackup-drill.timer \
+    "GridBackup Restore Drill" "*-*-15 07:00:00"
+
 echo "  ✓ backup timers written (local 02:00, cloud 04:00, gdrive 05:00)"
 echo "  ✓ check timers written (local weekly Sun 06:00, cloud monthly 06:30)"
+echo "  ✓ drill timer written (monthly 15th 07:00)"
 
 systemctl daemon-reload
 
@@ -338,6 +367,7 @@ enable_timer resticprofile-backup@local.timer
 enable_timer resticprofile-backup@cloud.timer
 enable_timer resticprofile-check@local.timer
 enable_timer resticprofile-check@cloud.timer
+enable_timer gridbackup-drill.timer
 
 if $GDRIVE_ENABLED; then
     enable_timer resticprofile-backup@gdrive.timer

@@ -1,0 +1,57 @@
+# Changelog
+
+All notable changes to GridBackup are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
+
+## [1.0.0] — 2026-07-08
+
+First audited, enterprise-hardened release.
+
+### Fixed
+- **Failed backups no longer report as successful.** `post-backup.sh`
+  previously branched on environment variables resticprofile never sets, so
+  failures pinged Healthchecks as alive and pushed success notifications.
+  Telemetry now uses the hook argument and the real `PROFILE_NAME` /
+  `ERROR_EXIT_CODE` / `ERROR_MESSAGE` variables.
+- **Hook scoping.** Lifecycle hooks moved from the profile root into the
+  `backup:` section — previously every `snapshots`/`restore`/`check`
+  invocation re-dumped all databases, wiped staging, and post-backup's own
+  snapshot lookup recursed infinitely.
+- Removed invalid config keys (`password-env`, `global.restic-arguments`);
+  added profile `env-file` so manual runbook commands load `.env`.
+- Fragile `export $(grep | xargs)` env parsing replaced with
+  `set -a; source; set +a` in all scripts.
+- MariaDB 11+ images (which dropped the `mysql` client name) are supported.
+
+### Changed
+- **Per-database dumps** (`pg_dump` per DB + globals; `mysqldump` per DB)
+  replace full-cluster dumps, with validation (non-empty + completion
+  marker). Full-cluster dumps could not be safely restored into a copy.
+- **Cloud repository is now write-only from the host**: retention/prune
+  removed from the cloud profile; retention is an admin-side task with a
+  separate privileged key (see README runbook). This makes the ransomware
+  claim real — stolen host credentials cannot delete the vault.
+- **Recovery Engine rewritten** (`agent-restore`): validated snapshot
+  selection, typed confirmation for live paths, dry-run gate, container
+  isolation with trap-guaranteed restart, pre-restore checkpointing,
+  TIMESTAMP_COPY / OVERWRITE / SKIP conflict modes, `--file` direct
+  restores, and non-interactive `--drill` verification.
+- gdrive destination is **opt-in** (`ENABLE_GDRIVE` / `GDRIVE_REMOTE`).
+- Disk gate checks the staging and repository filesystems (percentage +
+  absolute GB floor), not just `/`.
+- Database discovery is label-first; image-signature matching is warn-only
+  with word boundaries (no more exporter false positives).
+
+### Added
+- Checksum verification of restic/resticprofile downloads; in-place
+  upgrades; architecture auto-detection.
+- Host-wide flock serialisation of all GridBackup jobs (kills the
+  02:00/04:00 staging race).
+- Scheduled integrity checks: weekly 5% read-data (local), monthly
+  structural (cloud).
+- Monthly restore drill timer (`gridbackup-drill.timer`).
+- Per-profile Healthchecks.io URLs; Prometheus node_exporter textfile
+  metrics; mount-boundary alerts; agent version in notifications.
+- Logrotate policy for `/var/log/gridbackup`.
+- CI (shellcheck + config validation + full docker-based integration test)
+  and `test/integration.sh` for local verification.
