@@ -1,5 +1,11 @@
 # Project Specification: Enterprise-Grade Native Backup Agent (Restic-Powered)
 
+> [!NOTE]
+> **Historical document.** This is the original design specification the project
+> was generated from. The implementation has since evolved (per-database dumps,
+> write-only cloud credentials, opt-in gdrive, integrity-check timers, restore
+> drills). The **README.md** is the authoritative reference.
+
 This document outlines the complete architectural design, code specifications, script logic, and deployment workflows for an automated, production-ready, host-level backup appliance.
 
 This plan is written as an explicit implementation guide for AI code-generation engines (such as Antigravity CLI, Aider, or Claude Engineer).

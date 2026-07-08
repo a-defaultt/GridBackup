@@ -1,4 +1,4 @@
-# Client Backup Agent
+# GridBackup
 
 > **Enterprise-grade, host-native backup appliance powered by [Restic](https://restic.net) + [resticprofile](https://github.com/creativeprojects/resticprofile). Automated, secure, and production-ready from a single install command.**
 
@@ -13,50 +13,40 @@
 5. [Repository Layout](#5-repository-layout)
 6. [Quick-Start Guide](#6-quick-start-guide)
 7. [Configuration Reference](#7-configuration-reference)
-   - [`.env` — Environment Variables](#env--environment-variables)
-   - [`config/profiles.yaml` — Backup Profiles](#configprofilesyaml--backup-profiles)
-   - [`config/excludes` — Exclusion Patterns](#configexcludes--exclusion-patterns)
 8. [Hook Scripts](#8-hook-scripts)
-   - [`pre-backup.sh`](#pre-backupsh)
-   - [`post-backup.sh`](#post-backupsh)
-   - [`restore.sh` — Interactive Disaster Recovery](#restoresh--interactive-disaster-recovery)
-     - [Step-by-Step Flow](#step-by-step-flow)
-     - [Database Conflict Resolution](#database-conflict-resolution)
 9. [Database Container Labelling](#9-database-container-labelling)
 10. [Systemd Integration](#10-systemd-integration)
 11. [Monitoring & Alerting](#11-monitoring--alerting)
 12. [Operational Runbook](#12-operational-runbook)
-    - [Initialise Repositories](#initialise-repositories)
-    - [Trigger a Manual Backup](#trigger-a-manual-backup)
-    - [View Logs](#view-logs)
-    - [List Snapshots](#list-snapshots)
-    - [Browse a Snapshot](#browse-a-snapshot)
-    - [Restore Files](#restore-files)
-    - [Verify Backup Integrity](#verify-backup-integrity)
-    - [Run the Interactive Recovery Wizard](#run-the-interactive-recovery-wizard)
 13. [Upgrade Guide](#13-upgrade-guide)
 14. [Troubleshooting](#14-troubleshooting)
-15. [Glossary](#15-glossary)
+15. [Uninstallation](#15-uninstallation)
+16. [Glossary](#16-glossary)
 
 ---
 
 ## 1. Overview
 
-This agent provides a complete, automated backup solution for production Linux hosts. It runs **natively on the host operating system** — not inside a container — giving it unrestricted access to every file, volume, and configuration artefact on the machine without the security hazards of exposing the Docker socket to a networked process.
+GridBackup provides a complete, automated backup solution for production Linux hosts. It runs **natively on the host operating system** — not inside a container — giving it unrestricted access to every file, volume, and configuration artefact on the machine without the security hazards of exposing the Docker socket to a networked process.
 
 **Key capabilities:**
 
 | Capability | Detail |
 |---|---|
 | Incremental snapshots | Restic content-addressed storage eliminates redundant data |
-| Database autodiscovery | Auto-detects PostgreSQL, MySQL, and MariaDB containers and dumps them atomically before snapshotting |
-| Dual-destination backup | Local disk (fast recovery) + immutable S3-compatible object store (ransomware protection) |
-| Automated scheduling | Native systemd timers — no cron, no fragile shell loops |
+| Database autodiscovery | Dumps PostgreSQL, MySQL, and MariaDB containers **per database** before snapshotting, with dump validation |
+| Dual-destination backup | Local disk (fast recovery) + write-only S3-compatible object store (ransomware protection) |
+| Optional third destination | Google Drive via rclone — opt-in (see [GOOGLE_DRIVE_SETUP.md](GOOGLE_DRIVE_SETUP.md)) |
+| Automated scheduling | Native systemd timers, serialised host-wide via flock — no overlapping runs |
+| Scheduled integrity checks | Weekly data verification (local), monthly structural check (cloud) |
 | Resource-bounded | Runs inside systemd cgroup limits (CPU 40%, RAM 2 GB) to protect production workloads |
-| Push notifications | Real-time success/failure alerts via ntfy.sh |
-| Uptime monitoring | Integrates with Healthchecks.io heartbeat monitoring |
+| Push notifications | Real-time success/failure alerts via ntfy.sh with accurate failure detection |
+| Uptime monitoring | Healthchecks.io heartbeats — one check per profile |
+| Prometheus metrics | node_exporter textfile metrics per profile (opt-in) |
+| Checksum-verified installs | Binaries verified against published SHA256 manifests |
 | Idempotent installation | Safe to re-run `install.sh` after any configuration change |
-| Interactive disaster recovery | Guided `agent-restore` wizard with dry-run, container isolation, and three-mode DB conflict resolution |
+| Interactive disaster recovery | Guided `agent-restore` wizard with dry-run, container isolation, safety checkpointing, and three-mode DB conflict resolution |
+| Automated restore drills | `agent-restore --drill` verifies restorability non-interactively |
 
 ---
 
@@ -70,7 +60,7 @@ This agent provides a complete, automated backup solution for production Linux h
 |   |   Systemd Engine      |                    |  Docker Engine    |   |
 |   |  (Timers & Services)  |                    | (Client Stacks)   |   |
 |   +-----------+-----------+                    +---------+---------+   |
-|               | (Triggers)                               |             |
+|               | (Triggers, flock-serialised)             |             |
 |               v                                          | (Queries)   |
 |   +-----------+-----------+                              |             |
 |   |     resticprofile     +------------------------------+             |
@@ -86,7 +76,8 @@ This agent provides a complete, automated backup solution for production Linux h
 |                                                                        |
 +-----------------------------------+------------------------------------+
                                     |
-                                    | (Secure Uploads via TLS)
+                                    | (Secure Uploads via TLS,
+                                    |  WRITE-ONLY credentials)
                                     v
                  +------------------+------------------+
                  |            REMOTE STORAGE           |
@@ -96,18 +87,25 @@ This agent provides a complete, automated backup solution for production Linux h
 
 ### Execution flow per backup run
 
-1. **systemd timer** fires and starts `resticprofile-backup@{profile}.service`
-2. **resticprofile** reads `profiles.yaml` and the injected `.env` file
-3. **`pre-backup.sh`** runs:
-   - Checks free disk space against the configured threshold
+1. **systemd timer** fires and starts `resticprofile-backup@{profile}.service`; `flock` guarantees only one GridBackup job runs at a time host-wide
+2. **resticprofile** reads `profiles.yaml` and loads `.env` (via both systemd `EnvironmentFile` and the profile's `env-file`)
+3. **`pre-backup.sh`** (backup-scoped `run-before` hook) runs:
+   - Checks free disk space (percentage **and** absolute GB floor) on the staging and repository filesystems
    - Wipes and re-creates the staging directory
-   - Iterates all running containers, identifies databases, and dumps them into the staging directory
+   - Dumps every labelled database container **per database**, validates each dump
+   - Warns about unlabelled database lookalikes and nested mounts that `one-file-system` would skip
 4. **restic backup** snapshots the declared source paths (volumes, `/opt`, `/etc`, staging dir)
-5. **restic forget + prune** applies the retention policy
+5. **restic forget + prune** applies the retention policy (local profile only — see [Security Model](#3-security-model))
 6. **`post-backup.sh success|failure`** runs:
-   - Pings Healthchecks.io
+   - Pings the profile's Healthchecks.io check (or `/fail`)
    - Sends a push notification via ntfy.sh
-   - Wipes the staging directory
+   - Writes Prometheus textfile metrics (if configured)
+7. **`post-backup.sh finally`** always wipes the staging directory, success or failure
+
+> [!IMPORTANT]
+> Hook scripts are scoped to the **backup command only** (declared inside the
+> `backup:` section of `profiles.yaml`). Read-only operations — `snapshots`,
+> `check`, `restore`, `mount` — never re-dump databases or touch staging.
 
 ---
 
@@ -118,12 +116,34 @@ This agent provides a complete, automated backup solution for production Linux h
 | Container escape | Agent runs on bare metal; no elevated container privileges needed |
 | Docker socket exposure | Agent calls `docker` CLI as root on the host; socket never shared into any container |
 | Credential exfiltration | `.env` is stored at `chmod 600` under `/etc/resticprofile/`; readable only by root |
-| Ransomware / accidental deletion | Cloud repo uses S3 Object Lock (WORM); restic uses content-addressed, append-only packs |
+| **Ransomware / stolen host credentials** | The cloud repository is written with **write-only S3 credentials** — the host can add snapshots but can never delete or overwrite them. Retention for the cloud repo is an admin-side task run from a trusted machine with a separate privileged key (see [runbook](#admin-side-cloud-retention)) |
+| Supply-chain tampering | `install.sh` verifies restic/resticprofile downloads against the projects' published SHA256 manifests before installing |
+| Database credentials | MySQL/MariaDB root passwords are read from **inside** each container's environment — never stored in the host `.env` |
 | Resource exhaustion | systemd cgroup enforces `MemoryMax=2G` and `CPUQuota=40%` per backup job |
-| Filesystem inconsistency | `--one-file-system` prevents cross-mount traversal; DB dumps are atomic (pg_dumpall / mysqldump `--single-transaction`) |
+| Concurrent-run corruption | All GridBackup jobs share a host-wide `flock`; the cloud run can never race the local run's staging directory |
+| Filesystem inconsistency | `--one-file-system` prevents cross-mount traversal (nested mounts are detected and alerted); DB dumps are transactional (`pg_dump` / `mysqldump --single-transaction`) |
 
 > [!CAUTION]
 > The `/etc/resticprofile/.env` file contains your S3 credentials and restic repository password. **Never commit this file to version control.** The `.env.template` is the only file that should be committed.
+
+### Provisioning the write-only cloud key
+
+Create **two** S3 credentials for the backup bucket:
+
+1. **Host key** (goes in `.env`): allow `s3:PutObject`, `s3:GetObject`, `s3:ListBucket` — deny/omit `s3:DeleteObject`. Restic can back up and restore with this key but never delete packs.
+2. **Admin key** (kept off-host): full permissions; used only for the scheduled retention task from a trusted machine.
+
+Example policy fragment for the host key:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": ["s3:PutObject", "s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+  "Resource": ["arn:aws:s3:::YOUR-BUCKET", "arn:aws:s3:::YOUR-BUCKET/*"]
+}
+```
+
+Combine with S3 Object Lock (compliance mode) for defence in depth.
 
 ---
 
@@ -134,42 +154,45 @@ This agent provides a complete, automated backup solution for production Linux h
 | Requirement | Minimum |
 |---|---|
 | OS | Any systemd-based Linux (Ubuntu 22.04+, Debian 12+, RHEL 9+) |
-| Architecture | x86_64 (`amd64`) or ARM64 (adjust `ARCH` variable in `install.sh`) |
+| Architecture | x86_64 (`amd64`) or ARM64 — auto-detected by the installer |
 | RAM | 512 MB free during backup window |
-| Disk | Enough local free space to hold database dumps (configured via `MIN_FREE_DISK_PERCENT`) |
+| Disk | Enough local free space for database dumps (`MIN_FREE_DISK_PERCENT` / `MIN_FREE_DISK_GB`) |
 
 ### Required host tools (validated by installer)
 
 ```
-curl  jq  docker  sed  grep  awk  bzip2
+curl  jq  docker  sed  grep  awk  bzip2  flock  sha256sum  tar
+rclone   (only when the gdrive destination is enabled)
 ```
-
-All of these are present by default on any Docker host running Ubuntu/Debian. Install missing tools via your package manager before running `install.sh`.
 
 ### External accounts
 
 | Service | Purpose | URL |
 |---|---|---|
-| Wasabi / AWS S3 | Remote immutable backup repository | https://wasabi.com |
-| Healthchecks.io | Heartbeat uptime monitoring | https://healthchecks.io |
+| Wasabi / AWS S3 | Remote write-only backup repository | https://wasabi.com |
+| Healthchecks.io | Heartbeat uptime monitoring (one check per profile recommended) | https://healthchecks.io |
 | ntfy.sh | Push notification channel | https://ntfy.sh |
+| Google Drive (optional) | Third backup destination via rclone | https://drive.google.com |
 
 ---
 
 ## 5. Repository Layout
 
 ```text
-client-backup-agent/
-├── install.sh                       # Idempotent system installer and supervisor
-├── .env.template                    # Raw client configuration environment blueprint
+GridBackup/
+├── install.sh                       # Idempotent, checksum-verifying installer
+├── uninstall.sh                     # Headless uninstaller (--purge for full removal)
+├── .env.template                    # Client configuration blueprint
 ├── README.md                        # This document
+├── GOOGLE_DRIVE_SETUP.md            # Opt-in Google Drive destination guide
+├── ProjectSpec.md                   # Historical design document
 └── config/
-    ├── profiles.yaml                # Core resticprofile orchestration blueprint
-    ├── excludes                     # Global rule definitions for dropped patterns
+    ├── profiles.yaml                # resticprofile orchestration blueprint
+    ├── excludes                     # Global exclusion patterns
     └── scripts/
-        ├── pre-backup.sh            # Discovery, isolation, sizing, and atomic dump parsing
-        ├── post-backup.sh           # Error routing, metrics generation, notification parsing
-        └── restore.sh               # Interactive disaster recovery orchestrator
+        ├── pre-backup.sh            # Pre-flight checks, per-DB dumps, validation
+        ├── post-backup.sh           # Telemetry: healthchecks, ntfy, metrics, cleanup
+        └── restore.sh               # Recovery Engine (wizard / --file / --drill)
 ```
 
 After installation, the agent's runtime configuration lives at:
@@ -177,18 +200,14 @@ After installation, the agent's runtime configuration lives at:
 ```text
 /etc/resticprofile/
 ├── .env                             # Populated secrets (chmod 600, root-only)
-├── profiles.yaml                    # Backup profile definitions
-├── excludes                         # Exclusion pattern file
+├── profiles.yaml
+├── excludes
 └── scripts/
     ├── pre-backup.sh
     ├── post-backup.sh
     └── restore.sh                   # Symlinked to /usr/local/bin/agent-restore
-```
 
-`install.sh` creates a global symlink so the wizard is reachable from any directory during an active emergency:
-
-```bash
-/usr/local/bin/agent-restore → /etc/resticprofile/scripts/restore.sh
+/var/log/gridbackup/                 # Recovery engine log (logrotate-managed)
 ```
 
 ---
@@ -209,10 +228,8 @@ cd GridBackup
 
 ```bash
 cp .env.template .env
-nano .env        # or your preferred editor
+nano .env        # populate every REPLACE_WITH_* value
 ```
-
-Populate every `REPLACE_WITH_*` value. See [Configuration Reference](#7-configuration-reference) for full details on each variable.
 
 ### Step 3 — Run the installer
 
@@ -221,38 +238,27 @@ sudo ./install.sh
 ```
 
 The installer will:
-- Validate host dependencies
-- Download `restic` and `resticprofile` binaries if not already present
+- Validate host dependencies and auto-detect the architecture
+- Download, **checksum-verify**, and install `restic` + `resticprofile` (upgrading in place when pinned versions change)
 - Deploy config files to `/etc/resticprofile/`
-- Generate and enable systemd service and timer units
+- Generate systemd backup + integrity-check units and enable the timers
+- Enable the gdrive timer only if you opted in via `.env`
 
 ### Step 4 — Initialise the repositories
 
-> **Run these exactly once** per deployment. They create the restic metadata structures in each storage backend.
+> **Run these exactly once** per deployment. Thanks to the profile-level
+> `env-file`, manual commands load `.env` automatically.
 
 ```bash
-# Initialise the local repository
 resticprofile --config /etc/resticprofile/profiles.yaml --name local init
-
-# Initialise the remote S3 repository
 resticprofile --config /etc/resticprofile/profiles.yaml --name cloud init
 ```
 
 ### Step 5 — Run a smoke test
 
 ```bash
-# Trigger the local backup immediately
 systemctl start resticprofile-backup@local.service
-
-# Follow the live log output
 journalctl -u resticprofile-backup@local.service -f
-```
-
-A successful run ends with output similar to:
-```
-[2026-06-11 02:00:15] Pre-backup processing successfully finished.
-snapshot abc123de saved
-[2026-06-11 02:03:42] Backup executed successfully. Dispatching telemetry pings.
 ```
 
 ---
@@ -261,79 +267,51 @@ snapshot abc123de saved
 
 ### `.env` — Environment Variables
 
-The `.env` file is the single source of truth for all client-specific settings. It lives at `/etc/resticprofile/.env` on the host (mode `600`).
+Lives at `/etc/resticprofile/.env` on the host (mode `600`).
 
 | Variable | Required | Description |
 |---|---|---|
 | `CLIENT_NAME` | ✓ | Human-readable client identifier used in notification titles |
 | `HOST_IDENTIFIER` | ✓ | Hostname or role label included in alert messages |
 | `RESTIC_PASSWORD` | ✓ | Encryption passphrase for all restic repositories. Generate with `openssl rand -base64 48` |
-| `LOCAL_REPO_PATH` | ✓ | Absolute filesystem path for the local restic repository (e.g. `/mnt/backups/local-restic-repo`) |
+| `LOCAL_REPO_PATH` | ✓ | Absolute filesystem path for the local restic repository |
 | `REMOTE_S3_REPO` | ✓ | Full restic S3 URI (e.g. `s3:s3.us-east-1.wasabisys.com/my-bucket`) |
-| `AWS_ACCESS_KEY_ID` | ✓ | S3-compatible access key |
-| `AWS_SECRET_ACCESS_KEY` | ✓ | S3-compatible secret key |
-| `HEALTHCHECKS_IO_URL` | ✓ | Full ping URL from your Healthchecks.io check (e.g. `https://hc-ping.com/your-uuid`) |
-| `NOTIFY_WEBHOOK_URL` | ✓ | ntfy.sh topic URL (e.g. `https://ntfy.sh/my-secure-topic`) |
-| `MAX_DB_DUMP_DURATION_MINUTES` | ✓ | Timeout in minutes before a database dump is killed and the backup aborted (default: `20`) |
-| `MIN_FREE_DISK_PERCENT` | ✓ | Minimum required free disk percentage on `/`; backup aborts if below this (default: `15`) |
-| `TEMPORARY_DUMP_DIR` | ✓ | Staging directory for database dumps; created fresh before each run and wiped after (default: `/var/tmp/backup_stage`) |
+| `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | ✓ | **Write-only** S3 credentials (see [Security Model](#3-security-model)) |
+| `HEALTHCHECKS_IO_URL` | ✓ | Fallback Healthchecks.io ping URL |
+| `HEALTHCHECKS_IO_URL_LOCAL` / `_CLOUD` / `_GDRIVE` | recommended | Per-profile ping URLs — without them, one profile's success ping can mask another profile dying |
+| `HEALTHCHECKS_IO_URL_DRILL` | optional | Pinged by `agent-restore --drill` |
+| `NOTIFY_WEBHOOK_URL` | ✓ | ntfy.sh topic URL |
+| `MAX_DB_DUMP_DURATION_MINUTES` | ✓ | Timeout per database dump before the backup aborts (default `20`) |
+| `MIN_FREE_DISK_PERCENT` | ✓ | Minimum free-space percentage on staging/repo filesystems (default `15`) |
+| `MIN_FREE_DISK_GB` | optional | Absolute free-space floor in GB (default `5`) |
+| `TEMPORARY_DUMP_DIR` | ✓ | Staging directory for database dumps (default `/var/tmp/backup_stage`) |
+| `ENABLE_GDRIVE` | optional | `true` enables the gdrive timer; explicit `false` always disables it |
+| `GDRIVE_REMOTE` / `GDRIVE_PATH` | optional | rclone remote name and Drive folder for the gdrive profile |
+| `NODE_EXPORTER_TEXTFILE_DIR` | optional | Prometheus textfile collector directory for metrics |
 
 > [!TIP]
-> Generate a strong password: `openssl rand -base64 48`
->
-> Store it in a password manager immediately — **a lost restic password means permanent data loss**.
-
----
+> Store the restic password in a password manager immediately — **a lost restic password means permanent data loss**.
 
 ### `config/profiles.yaml` — Backup Profiles
 
-The profiles file is the resticprofile orchestration blueprint. It defines three profiles:
+| Profile | Repository | Retention | Notes |
+|---|---|---|---|
+| `base` | — (abstract) | — | Declares sources, excludes, `env-file`, and the backup-scoped hooks |
+| `local` | `local:${LOCAL_REPO_PATH}` | 14 daily / 4 weekly / 12 monthly, prune after backup | 5% read-data integrity check (scheduled weekly) |
+| `cloud` | `${REMOTE_S3_REPO}` | **None on host** — admin-side task | Write-only credentials; structural check monthly |
+| `gdrive` | `rclone:${GDRIVE_REMOTE}:${GDRIVE_PATH}` | 7 daily / 4 weekly / 2 monthly | Opt-in via `.env` |
 
-#### `base` (abstract — never run directly)
-
-Shared parameters inherited by all concrete profiles:
-- Injects S3 credentials from environment
-- Registers pre/post hook scripts
-- Declares backup sources: Docker named volumes, `/opt`, `/etc`, and the DB staging dir
-- Applies the global exclude file
-- Tags every snapshot with `automated-system-backup`
-
-#### `local` (inherits `base`)
-
-| Setting | Value | Rationale |
-|---|---|---|
-| Repository | `local:${LOCAL_REPO_PATH}` | NVMe/SSD local disk for instant restores |
-| `keep-daily` | 14 | Two weeks of granular daily recovery points |
-| `keep-weekly` | 4 | One month of weekly recovery points |
-| `keep-monthly` | 12 | One year of monthly recovery points |
-| `check.read-data-subset` | 5% | Stochastic integrity check on a random 5% of pack data per run |
-
-#### `cloud` (inherits `base`)
-
-| Setting | Value | Rationale |
-|---|---|---|
-| Repository | `${REMOTE_S3_REPO}` | Off-site immutable object store |
-| `keep-daily` | 7 | Lean daily set to control egress costs |
-| `keep-weekly` | 4 | One month of weeklies |
-| `keep-monthly` | 2 | Two months of monthlies |
-
-> [!NOTE]
-> The `global` block sets `ionice-class: 2 / ionice-level: 6` and `nice: 10` so backup I/O is always lower priority than production application I/O.
-
----
+The `global` block sets `ionice-class: 2 / ionice-level: 6` and `nice: 10` so backup I/O never starves production workloads.
 
 ### `config/excludes` — Exclusion Patterns
 
-The exclusions file prevents restic from snapshotting paths that are either unsafe to read (pseudo-filesystems) or wasteful to back up (dependency trees, build caches).
-
 | Pattern | Reason |
 |---|---|
-| `/proc/*`, `/sys/*`, `/dev/*`, `/run/*` | Virtual kernel filesystems — not real files |
-| `/tmp/*`, `/var/tmp/backup_stage/*` | Transient data; staging dir is wiped per run |
-| `**/.cache`, `**/Cache`, `**/caches` | Application caches — easily regenerated |
+| `/proc/*`, `/sys/*`, `/dev/*`, `/run/*` | Virtual kernel filesystems |
+| `/tmp/*`, `/var/tmp/backup_stage/*` | Transient data; staging is snapshotted via its declared source path |
+| `**/.cache`, `**/Cache`, `**/caches` | Application caches |
 | `**/node_modules`, `**/bower_components` | Dependency trees — restored from lockfiles |
-| `/var/lib/docker/overlay2/*` | Container layer storage — not needed (volumes are backed up) |
-| `/var/lib/docker/containers/*` | Container runtime metadata — regenerated on start |
+| `/var/lib/docker/overlay2/*`, `/var/lib/docker/containers/*` | Container layer/runtime data — volumes are backed up instead |
 
 ---
 
@@ -341,150 +319,93 @@ The exclusions file prevents restic from snapshotting paths that are either unsa
 
 ### `pre-backup.sh`
 
-**Location on host:** `/etc/resticprofile/scripts/pre-backup.sh`
-**Triggered by:** `run-before` hook in `profiles.yaml`
+**Triggered by:** `backup.run-before` in `profiles.yaml`
 
-#### Disk space check
+1. **Disk gate** — checks the filesystems hosting `TEMPORARY_DUMP_DIR` **and** `LOCAL_REPO_PATH` against both `MIN_FREE_DISK_PERCENT` and `MIN_FREE_DISK_GB`
+2. **Staging reset** — staging dir deleted and re-created with mode `700`
+3. **Label-first DB discovery** — every container with a `backup.db` label is dumped by its label (custom images included); unlabelled containers that merely *look* like databases only trigger alerts
+4. **Per-database dumps** with validation (non-empty + engine completion marker):
 
-```bash
-FREE_SPACE_PCT=$(df -h / | awk 'NR==2 {print $5}' | sed 's/%//')
-```
-
-Reads the used-space percentage of the root filesystem. If free space falls below `MIN_FREE_DISK_PERCENT`, the script exits with code `1`, immediately aborting the backup and triggering `run-after-fail`.
-
-#### Staging directory initialisation
-
-The `TEMPORARY_DUMP_DIR` is deleted and recreated with mode `700` (root-only access) before every run, ensuring no stale dumps from a previous failed run interfere.
-
-#### Database autodiscovery
-
-The script iterates over every running container reported by `docker ps`. For each container, it inspects:
-1. **Image name** — matched against `postgres`, `mysql`, or `mariadb` (substring match)
-2. **`backup.db` label** — determines the dump strategy
-
-See [Database Container Labelling](#9-database-container-labelling) for how to configure containers.
-
-**Exit codes:**
-
-| Code | Meaning |
+| File in staging | Content |
 |---|---|
-| `0` | All checks passed, backup proceeds |
-| `1` | Disk space below threshold |
-| `2` | PostgreSQL dump failed or timed out |
-| `3` | MySQL/MariaDB dump failed or timed out |
+| `<container>__globals.pg.sql` | PostgreSQL roles/tablespaces (`pg_dumpall --globals-only`) |
+| `<container>__<db>.pg.sql` | One PostgreSQL database (`pg_dump`, database-agnostic) |
+| `<container>__<db>.mysql.sql` | One MySQL/MariaDB database (`mysqldump --single-transaction --routines --triggers --events`) |
 
----
+5. **Mount-boundary guard** — alerts when filesystems are mounted below a backup source (skipped by `one-file-system`)
+
+**Exit codes:** `0` OK · `1` disk space · `2` PostgreSQL dump failure · `3` MySQL/MariaDB dump failure
 
 ### `post-backup.sh`
 
-**Location on host:** `/etc/resticprofile/scripts/post-backup.sh`
-**Triggered by:** `run-after` (success path) and `run-after-fail` (failure path)
+**Triggered by:** `backup.run-after` (`success`), `backup.run-after-fail` (`failure`), `backup.run-finally` (`finally`)
 
-Accepts a single argument: `success` or `failure`.
-
-#### Success path
-
-```
-1. Ping HEALTHCHECKS_IO_URL               → marks check as alive
-2. POST to NOTIFY_WEBHOOK_URL (ntfy.sh)   → ✅ "Backup Successful — {CLIENT_NAME}"
-3. Wipe TEMPORARY_DUMP_DIR/*              → clean staging area
-```
-
-#### Failure path
-
-```
-1. Ping HEALTHCHECKS_IO_URL/fail          → marks check as failed → triggers its own alerts
-2. POST to NOTIFY_WEBHOOK_URL (ntfy.sh)   → 🔥 "BACKUP CRITICAL FAILURE — {CLIENT_NAME}"
-3. Wipe TEMPORARY_DUMP_DIR/*              → always clean up, even on failure
-```
+| Argument | Behaviour |
+|---|---|
+| `success` | Ping per-profile healthcheck, write success metric, send ✅ notification with snapshot ID + agent version |
+| `failure` | Ping `<healthcheck>/fail`, write failure metric, send priority-5 🔥 notification with the real `ERROR_EXIT_CODE` / `ERROR_MESSAGE` from resticprofile |
+| `finally` | Always wipe the staging directory |
 
 > [!NOTE]
-> Both curl calls use `|| true` — notification failures are **non-fatal**. A broken webhook will never cause a backup to be recorded as failed.
+> Notification failures are **non-fatal** (`|| true`): a broken webhook never
+> flips a backup's recorded outcome.
 
----
+### `restore.sh` — The Recovery Engine
 
-### `restore.sh` — Interactive Disaster Recovery
+**Global alias:** `sudo agent-restore` (symlinked by the installer)
 
-**Location on host:** `/etc/resticprofile/scripts/restore.sh`
-**Global alias:** `sudo agent-restore` (symlinked to `/usr/local/bin/agent-restore` by the installer)
+| Mode | Purpose |
+|---|---|
+| *(none)* | Interactive recovery wizard |
+| `--file <dump.sql>` | Direct SQL dump restoration into a running container |
+| `--drill` | Non-interactive restore verification (for timers/CI) |
 
-The recovery wizard provides a guided, multi-stage shell interface for safe, auditable restoration from any restic snapshot. It is designed to be used under pressure — every dangerous action requires explicit typed confirmation.
-
-#### Step-by-Step Flow
+#### Wizard flow
 
 | Step | What happens |
 |---|---|
-| **1 — Profile selection** | Choose `local` (on-disk) or `cloud` (S3) repository |
-| **2 — Snapshot selection** | Lists all available snapshots; operator enters a snapshot ID or `latest` |
-| **3 — Target path** | Choose the destination directory; live system paths (`/`, `/etc`, `/usr`) require typing `I UNDERSTAND` |
-| **4 — Dry-run gate** | Option to execute a dry-run first — lists all files that *would* be written without touching the disk |
-| **5 — Container isolation** | Lists all running containers; optionally stops them to prevent split-brain state during volume restoration |
-| **6 — Restore execution** | Runs `resticprofile restore` with the selected parameters |
-| **7 — Database reinsertion** | Discovers SQL dumps in the restored staging area and reinserts them into live containers |
+| 1 — Profile | `local` or `cloud` |
+| 2 — Snapshot | Listed, then **validated** against the repository (`latest` or hex ID) |
+| 3 — Target path | Live system paths (`/`, `/etc`, `/usr`, `/opt`, `/var`) require typing `I UNDERSTAND` |
+| 4 — Dry-run gate | Optional `--dry-run` listing before any disk writes |
+| 5 — Container isolation | Optionally stop all running containers; they are **always restarted on exit** (trap-guaranteed), even if the restore crashes |
+| 6 — Safety checkpoint | Sensitive targets trigger a local snapshot tagged `pre-restore-checkpoint` before anything is written |
+| 7 — Restore | `resticprofile restore` with the selected parameters |
+| 8 — DB reinsertion | Discovers per-database dumps in the restored tree and reinserts them |
 
-#### Database Conflict Resolution
-
-When restored database dumps are found, the operator is presented with **three conflict resolution modes** that apply to all reinserted databases in that session:
+#### Database conflict resolution
 
 | Mode | Behaviour | When to use |
 |---|---|---|
-| `TIMESTAMP_COPY` **(default)** | Creates a new database named `<original>_restored_<YYYYMMDD_HHMMSS>` and imports the dump there | Always the safest choice — existing live data is never touched. Operator can inspect the restored copy and manually merge or promote it. |
-| `OVERWRITE` | Drops the existing database cluster and reimports from the dump | Only when the live database is corrupted or the snapshot is the authoritative source. Requires typing `OVERWRITE` to confirm. |
-| `SKIP` | Leaves all databases untouched; only flat files are restored | When only filesystem files are needed and database state is healthy |
+| `TIMESTAMP_COPY` **(default)** | Imports each dump into `<db>_restored_<YYYYMMDD_HHMMSS>` — live data is never touched | Always the safest choice; inspect, then promote manually |
+| `OVERWRITE` | Drops and re-creates each database from the dump. Requires typing `OVERWRITE` | Only when the live database is corrupt or the snapshot is authoritative |
+| `SKIP` | Restores flat files only | Database state is healthy |
 
 > [!CAUTION]
-> `OVERWRITE` permanently destroys all live transaction data that was written between the snapshot timestamp and the moment you run the wizard. Use `TIMESTAMP_COPY` and manually validate the restored data before promoting it to production.
+> Full-cluster dumps (legacy `pg_dumpall` / `--all-databases` files) contain
+> `CREATE DATABASE` / `\connect` statements that escape into live databases.
+> The engine **refuses** them in `TIMESTAMP_COPY` mode — they can only be
+> replayed under `OVERWRITE` with explicit confirmation.
 
-#### Exit codes
-
-| Code | Meaning |
-|---|---|
-| `0` | Recovery completed (or dry-run completed cleanly) |
-| `1` | Missing root privileges or required binary not in PATH |
-| `2` | Invalid operator input (blank snapshot ID, unconfirmed risk) |
-| `3` | `resticprofile restore` command failed |
-| `4` | SQL reinsertion encountered one or more errors |
-
-#### Usage
-
-```bash
-# Run the interactive wizard (always requires root)
-sudo agent-restore
-
-# The wizard is fully interactive — no flags are needed.
-# For scripted / non-interactive restores, call resticprofile directly:
-resticprofile --config /etc/resticprofile/profiles.yaml \
-              --name local \
-              restore latest \
-              --target /var/tmp/restore_stage
-```
+**Exit codes:** `0` OK · `1` privileges/binary missing · `2` invalid input · `3` restore failed · `4` reinsertion errors
 
 ---
 
 ## 9. Database Container Labelling
 
-The backup agent autodiscovers databases via Docker container labels. You **must** label every database container with `backup.db` so the agent knows what to do with it.
-
-### Supported label values
+The agent dumps databases via Docker container labels. **Label every database container** with `backup.db`:
 
 | Label | Behaviour |
 |---|---|
-| `backup.db=postgres` | Runs `pg_dumpall` inside the container |
-| `backup.db=mysql` | Runs `mysqldump --all-databases --single-transaction` inside the container |
-| `backup.db=mariadb` | Same as `mysql` |
+| `backup.db=postgres` | Per-database `pg_dump` + globals |
+| `backup.db=mysql` / `backup.db=mariadb` | Per-database `mysqldump --single-transaction` |
 | `backup.db=skip` | Silences the "unprotected database" warning — no dump taken |
-
-### Docker Compose example
 
 ```yaml
 # docker-compose.yml
 services:
   db:
     image: postgres:16
-    environment:
-      POSTGRES_USER: myapp
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-      POSTGRES_DB: myapp
     volumes:
       - postgres_data:/var/lib/postgresql/data
     labels:
@@ -493,51 +414,40 @@ services:
   cache:
     image: redis:7
     labels:
-      backup.db: "skip"              # ← Silence warning; Redis uses AOF/RDB files in volumes
+      backup.db: "skip"              # ← Redis persists via its volume
 ```
 
 > [!WARNING]
-> Any container whose image name contains `postgres`, `mysql`, or `mariadb` but **lacks** a `backup.db` label will trigger:
-> - A warning written to stderr (visible in `journalctl`)
-> - A high-priority ntfy.sh push notification
-
-This is intentional — an unlabelled database is likely an oversight and should never be silently skipped.
+> An unlabelled container whose image looks like a database triggers a
+> stderr warning **and** a high-priority ntfy.sh alert on every run. An
+> unlabelled database is likely an oversight and is never silently skipped.
 
 ---
 
 ## 10. Systemd Integration
 
-The installer creates a **template service** and **per-profile timer** units.
-
 ### Unit files
 
-| File | Purpose |
-|---|---|
-| `/etc/systemd/system/resticprofile-backup@.service` | Template service; `%i` / `%I` are replaced by the profile name at runtime |
-| `/etc/systemd/system/resticprofile-backup@local.timer` | Fires daily at **02:00** (local backup) |
-| `/etc/systemd/system/resticprofile-backup@cloud.timer` | Fires daily at **04:00** (cloud upload) |
+| File | Purpose | Schedule |
+|---|---|---|
+| `resticprofile-backup@.service` | Backup template (flock-serialised) | — |
+| `resticprofile-backup@local.timer` | Local backup | Daily 02:00 |
+| `resticprofile-backup@cloud.timer` | Cloud upload | Daily 04:00 |
+| `resticprofile-backup@gdrive.timer` | Google Drive upload (opt-in) | Daily 05:00 |
+| `resticprofile-check@.service` | Integrity-check template | — |
+| `resticprofile-check@local.timer` | 5% read-data verification | Weekly Sun 06:00 |
+| `resticprofile-check@cloud.timer` | Structural check | Monthly 1st 06:30 |
 
-### Service resource limits
+All jobs run under `MemoryMax=2G`, `CPUQuota=40%`, and share the
+`/run/gridbackup.lock` flock — a long local run simply delays the cloud run
+instead of racing it.
 
-```ini
-MemoryMax=2G      # Backup process may not use more than 2 GB RAM
-CPUQuota=40%      # Backup process limited to 40% of one CPU core
-```
-
-### Useful systemctl commands
+### Useful commands
 
 ```bash
-# Check timer status and next run time
 systemctl list-timers --all | grep resticprofile
-
-# View the service unit definition
 systemctl cat resticprofile-backup@local.service
-
-# Disable a profile temporarily (re-enable with enable --now)
-systemctl disable resticprofile-backup@cloud.timer
-
-# Check if a timer is active
-systemctl is-active resticprofile-backup@local.timer
+systemctl disable --now resticprofile-backup@cloud.timer   # pause a profile
 ```
 
 ---
@@ -546,302 +456,237 @@ systemctl is-active resticprofile-backup@local.timer
 
 ### Healthchecks.io
 
-1. Create a new check at https://healthchecks.io
-2. Set the **period** to `24h` and **grace** to `2h` (backup runs have up to 2 hours before the check signals dead)
-3. Copy the ping URL into `.env` as `HEALTHCHECKS_IO_URL`
+Create **one check per profile** (period `24h`, grace `2h`) plus one for the
+restore drill, and set the ping URLs in `.env`:
 
-The agent pings:
-- `HEALTHCHECKS_IO_URL` → success
-- `HEALTHCHECKS_IO_URL/fail` → explicit failure signal
+```
+HEALTHCHECKS_IO_URL_LOCAL / _CLOUD / _GDRIVE / _DRILL
+```
+
+The shared `HEALTHCHECKS_IO_URL` is used as fallback for any profile without
+its own check. The agent pings the check on success and `<url>/fail` on failure.
 
 ### ntfy.sh
 
-1. Choose a hard-to-guess topic name (treat it like a secret)
-2. Subscribe via the [ntfy.sh app](https://ntfy.sh) or browser
-3. Set the topic URL in `.env` as `NOTIFY_WEBHOOK_URL`
-
 | Event | Priority | Tags |
 |---|---|---|
-| Backup success | `default` | `white_check_mark`, `automated` |
+| Backup success (with snapshot ID + agent version) | `default` | `white_check_mark`, `automated` |
 | Unlabelled database found | `high` | `warning`, `database` |
-| Backup failure | `max` | `x`, `skull`, `fire` |
+| Nested mounts under a backup source | `high` | `warning`, `floppy_disk` |
+| Backup failure (with real exit code + error) | `max (5)` | `x`, `skull`, `fire` |
+
+### Prometheus (optional)
+
+Set `NODE_EXPORTER_TEXTFILE_DIR` (or create the default
+`/var/lib/node_exporter/textfile_collector`) and each run writes:
+
+```
+gridbackup_last_run_timestamp_seconds{profile="local"} 1767846000
+gridbackup_last_run_success{profile="local"} 1
+```
+
+Alert on `time() - gridbackup_last_run_timestamp_seconds > 90000` or
+`gridbackup_last_run_success == 0`.
 
 ---
 
 ## 12. Operational Runbook
 
-### Initialise Repositories
-
-> Run once per fresh deployment or when pointing to a new storage backend.
+### Initialise repositories
 
 ```bash
-# Local repository
 resticprofile --config /etc/resticprofile/profiles.yaml --name local init
-
-# Remote S3 repository
 resticprofile --config /etc/resticprofile/profiles.yaml --name cloud init
 ```
 
----
-
-### Trigger a Manual Backup
+### Trigger a manual backup
 
 ```bash
-# Local profile
 systemctl start resticprofile-backup@local.service
-
-# Cloud profile
 systemctl start resticprofile-backup@cloud.service
 ```
 
----
-
-### View Logs
+### View logs
 
 ```bash
-# Follow live output from the local backup service
 journalctl -u resticprofile-backup@local.service -f
-
-# Show last 200 lines from the cloud service
-journalctl -u resticprofile-backup@cloud.service -n 200 --no-pager
-
-# Show all backup journal entries since yesterday
 journalctl -u "resticprofile-backup@*.service" --since yesterday
 ```
 
----
-
-### List Snapshots
+### List snapshots
 
 ```bash
-# List all snapshots in the local repository
 resticprofile --config /etc/resticprofile/profiles.yaml --name local snapshots
-
-# List cloud snapshots, most recent first
-resticprofile --config /etc/resticprofile/profiles.yaml --name cloud snapshots --latest 10
 ```
 
----
-
-### Browse a Snapshot
-
-Mount a snapshot read-only for inspection before restoring:
+### Browse a snapshot
 
 ```bash
 mkdir -p /mnt/restic-recovery
-
-# Mount (will stay mounted until umount)
 resticprofile --config /etc/resticprofile/profiles.yaml --name local mount /mnt/restic-recovery
-
-# In another terminal, browse the mounted snapshot tree
 ls -la /mnt/restic-recovery/snapshots/latest/
-
-# Unmount when done
 umount /mnt/restic-recovery
 ```
 
----
-
-### Restore Files
+### Restore
 
 ```bash
-# Restore the entire latest snapshot to a target directory
-restic --repo "${LOCAL_REPO_PATH}" \
-       --password-file <(echo "$RESTIC_PASSWORD") \
-       restore latest \
-       --target /mnt/restore-target
+# Guided wizard (recommended)
+sudo agent-restore
 
-# Restore a specific path from the latest snapshot
-restic --repo "${LOCAL_REPO_PATH}" \
-       --password-file <(echo "$RESTIC_PASSWORD") \
-       restore latest \
-       --include /etc/nginx \
-       --target /mnt/restore-target
+# Direct SQL dump reinsertion
+sudo agent-restore --file /path/to/container__mydb.pg.sql
 
-# Restore from a specific snapshot ID
-restic --repo "${LOCAL_REPO_PATH}" \
-       --password-file <(echo "$RESTIC_PASSWORD") \
-       restore abc123de \
-       --target /mnt/restore-target
+# Scripted filesystem restore
+resticprofile --config /etc/resticprofile/profiles.yaml --name local \
+              restore latest --target /var/tmp/restore_stage
 ```
 
-> [!TIP]
-> Use `resticprofile --name local snapshots` to find snapshot IDs. The `latest` keyword always refers to the most recent snapshot.
+### Verify backup integrity
 
----
-
-### Verify Backup Integrity
+Scheduled automatically (weekly local, monthly cloud). Manual runs:
 
 ```bash
-# Quick structural check (index + pack file existence)
 resticprofile --config /etc/resticprofile/profiles.yaml --name local check
-
-# Full data verification (reads and verifies every byte — slow but thorough)
-resticprofile --config /etc/resticprofile/profiles.yaml --name local check --read-data
-
-# Partial verification (random 10% sample — good for large repos)
 resticprofile --config /etc/resticprofile/profiles.yaml --name local check --read-data-subset=10%
 ```
 
----
-
-### Run the Interactive Recovery Wizard
-
-The `agent-restore` wizard guides you through the complete recovery process step-by-step. It now includes **Atomic Rollback Protection**, automatically creating a `pre-restore-checkpoint` before modifying sensitive system paths.
+### Run a restore drill
 
 ```bash
-# Launch the interactive recovery wizard
-sudo agent-restore
+sudo agent-restore --drill
 ```
 
-### Smart Direct Restoration (Elevated)
+Restores the latest local snapshot to scratch, verifies content exists, and
+test-imports a discovered PostgreSQL dump into a throwaway container. Pings
+`HEALTHCHECKS_IO_URL_DRILL`. Schedule it monthly for continuous restore
+assurance.
 
-You can now point the Recovery Engine directly at an SQL dump file for intelligent re-insertion.
+### Admin-side cloud retention
+
+The host's write-only key cannot prune the cloud repository — run retention
+from a **trusted admin machine** with the privileged key:
 
 ```bash
-# Directly restore a database dump into a running container
-sudo agent-restore --file /path/to/my_database.sql
+export AWS_ACCESS_KEY_ID=<admin-key> AWS_SECRET_ACCESS_KEY=<admin-secret>
+export RESTIC_PASSWORD=<repo-password>
+restic --repo s3:s3.us-east-1.wasabisys.com/my-bucket \
+       forget --keep-daily 7 --keep-weekly 4 --keep-monthly 2 --prune
 ```
 
-The engine will:
-1. **Auto-Detect** the database type (PostgreSQL or MySQL/MariaDB).
-2. **Smart Map** potential target containers.
-3. **Handle Conflicts** with `TIMESTAMP_COPY` (safe) or `OVERWRITE` (destructive) modes.
+Schedule this monthly (cron/CI on the admin machine). If the bucket uses
+Object Lock in compliance mode, set the lock retention shorter than your
+prune horizon.
 
 ---
 
 ## 13. Upgrade Guide
 
-### Upgrading restic or resticprofile binaries
+### Upgrading restic or resticprofile
 
-Edit the version variables at the top of `install.sh`:
-
-```bash
-RESTIC_VERSION="0.17.1"            # ← bump to new version
-RESTICPROFILE_VERSION="0.31.1"     # ← bump to new version
-```
-
-Then force a reinstall by removing the existing binaries and re-running:
+Bump the pinned versions at the top of `install.sh` and re-run it — the
+installer checksum-verifies the new binaries and upgrades in place:
 
 ```bash
-rm -f /usr/local/bin/restic /usr/local/bin/resticprofile
-sudo ./install.sh
+RESTIC_VERSION="0.17.0"
+RESTICPROFILE_VERSION="0.31.0"
 ```
-
-### Updating configuration files
-
-After editing any file in `config/`, re-run the installer to sync changes to `/etc/resticprofile/`:
 
 ```bash
 sudo ./install.sh
 ```
 
-The installer is idempotent — it will not touch your `.env` or remove existing repository data.
+### Updating configuration
+
+After editing any file in `config/`, re-run the installer to sync changes to
+`/etc/resticprofile/`. The installer never overwrites an existing `.env` and
+never touches repository data.
 
 ---
 
 ## 14. Troubleshooting
 
-### `install.sh` fails: "Missing essential system primitive: bzip2"
+### `install.sh` fails: missing system primitive
 
 ```bash
-# Debian / Ubuntu
-apt-get install -y bzip2
-
-# RHEL / Fedora
-dnf install -y bzip2
+apt-get install -y bzip2        # Debian / Ubuntu
+dnf install -y bzip2            # RHEL / Fedora
 ```
 
----
+### `install.sh` fails: checksum verification FAILED
 
-### Backup fails: "CRITICAL ERROR: Host storage space has fallen below critical threshold"
+The download was corrupted or tampered with. Re-run; if it persists, verify
+your network path (proxy/TLS interception) before trusting the host.
 
-The filesystem reported less than `MIN_FREE_DISK_PERCENT` free space. Resolve by:
+### Backup aborts: storage below threshold
 
-1. Pruning old snapshots: `resticprofile --name local forget --prune`
-2. Clearing large files in `/var/log/`, old Docker images: `docker image prune -a`
-3. Lowering `MIN_FREE_DISK_PERCENT` in `.env` (not recommended for production)
-
----
+1. Prune local snapshots: `resticprofile --name local forget --prune`
+2. Clear old Docker images: `docker image prune -a`
+3. Only as a last resort, lower `MIN_FREE_DISK_PERCENT` / `MIN_FREE_DISK_GB`
 
 ### Database dump fails or times out
 
-- Increase `MAX_DB_DUMP_DURATION_MINUTES` in `.env` for very large databases
-- Check that the container is healthy: `docker ps` and `docker logs <container>`
-- Ensure the container has sufficient CPU/RAM to run a dump during backup hours
+- Increase `MAX_DB_DUMP_DURATION_MINUTES` for very large databases
+- Check container health: `docker ps`, `docker logs <container>`
+- "Dump validation failed" means the dump was empty or truncated — treat as
+  a real failure, not noise
 
----
+### Notifications not arriving
 
-### ntfy.sh or Healthchecks.io notifications not arriving
+```bash
+curl -d "test" "${NOTIFY_WEBHOOK_URL}"
+curl -I https://ntfy.sh
+```
 
-- Test the webhook manually: `curl -d "test" "${NOTIFY_WEBHOOK_URL}"`
-- Verify the URLs in `/etc/resticprofile/.env` are correct
-- Check network connectivity from the host: `curl -I https://ntfy.sh`
-
----
+Failed backups showing as successes was a defect in versions before the
+telemetry rewrite — upgrade the agent if you see it.
 
 ### Restic `repo already exists` on `init`
 
-This means the repository was previously initialised. **Do not re-initialise** — it will not overwrite data, but it confirms the repo is ready. Simply proceed to running a backup.
+The repository was previously initialised — proceed to running a backup.
+
+### Cloud prune fails with access denied
+
+Expected: the host key is write-only. Run retention from the admin machine
+(see [runbook](#admin-side-cloud-retention)).
 
 ---
 
-### journalctl shows permission errors on `/var/lib/docker/volumes`
-
-Ensure the backup service runs as `root` (confirmed in the unit file via `User=root`). Re-run `install.sh` to ensure the service unit file is correctly deployed.
-
----
-
-## 16. Uninstallation
-
-To remove the agent and associated systemd services from the host:
+## 15. Uninstallation
 
 ```bash
-# Standard uninstall (keeps /etc/resticprofile/.env)
-sudo ./uninstall.sh
-
-# Purge uninstall (removes /etc/resticprofile/ directory, including .env)
-sudo ./uninstall.sh --purge
+sudo ./uninstall.sh          # keeps /etc/resticprofile/.env and logs
+sudo ./uninstall.sh --purge  # removes secrets and logs too
 ```
 
-The uninstaller stops services, removes timers and systemd units, deletes binary aliases, and cleans up staging directories.
+The uninstaller discovers and removes **all** GridBackup timers (including
+gdrive and the check timers), unit files, the logrotate policy, and staging
+directories. Binaries and backup repositories are always preserved — your
+snapshots stay restorable.
 
 ---
 
-## 17. Monitoring & Telemetry
-
-GridBackup provides rich status reporting via ntfy.sh and uptime monitoring via Healthchecks.io.
-
-- **Status Notifications**: Every backup run triggers a post-backup hook that sends a summary to your ntfy.sh topic.
-- **Success Details**: Includes Profile Name, Repository Path, Snapshot ID, and completion timestamp.
-- **Failure Alerts**: High-priority (Priority 5) alerts are dispatched immediately if a backup pipeline fails, including profile name, exit code, and error count.
-- **Uptime Heartbeats**: Healthchecks.io is pinged on both success (`/`) and failure (`/fail`) to ensure you are alerted if a scheduled job never executes.
-
----
-
-## 18. Glossary
+## 16. Glossary
 
 | Term | Definition |
 |---|---|
-| **Restic** | A fast, secure, deduplicated backup program that stores data in content-addressed repositories |
-| **resticprofile** | A YAML-based orchestration wrapper around restic that adds profile inheritance, scheduling, and lifecycle hooks |
-| **Snapshot** | An immutable point-in-time copy of all backed-up data, identified by a unique hash |
-| **Repository** | An encrypted, deduplicated store of backup data. Each storage destination (local, cloud) has its own repository |
-| **Pack file** | A compressed, encrypted bundle of data blocks stored within the repository |
-| **Retention policy** | Rules that determine how many snapshots to keep (`keep-daily`, `keep-weekly`, etc.) before pruning |
-| **Prune** | The process of removing pack files that are no longer referenced by any kept snapshot |
-| **Object Lock (WORM)** | S3 feature that prevents any stored object from being deleted or overwritten for a set retention period — protects against ransomware |
-| **pg_dumpall** | PostgreSQL utility that produces a plain SQL dump of all databases in a cluster — transactionally consistent |
-| **mysqldump --single-transaction** | MySQL utility flag that opens a consistent read transaction before dumping, avoiding table locks on InnoDB |
-| **Healthchecks.io** | Cron monitoring SaaS — alerts if an expected ping is not received within the configured period |
-| **ntfy.sh** | Open-source push notification service accessible via simple HTTP POST requests |
-| **ionice** | Linux utility to set the I/O scheduling class and priority of a process |
-| **cgroup** | Linux kernel mechanism for limiting, accounting, and isolating resource usage of a group of processes |
-| **systemd template unit** | A unit file containing `@` in its name, allowing multiple instances to be created by passing a parameter (e.g., `@local`, `@cloud`) |
-| **agent-restore** | Global shell alias (`/usr/local/bin/agent-restore`) created by the installer that launches the interactive disaster recovery wizard |
-| **TIMESTAMP_COPY** | DB conflict resolution mode that imports restored data into a new database named `<db>_restored_<YYYYMMDD_HHMMSS>`, preserving existing live data |
-| **OVERWRITE** | DB conflict resolution mode that drops the existing database and reimports from the snapshot dump — requires explicit typed confirmation |
-| **Split-brain** | A state where two copies of the same data diverge because a live process wrote to a database while its volume was simultaneously being restored |
+| **Restic** | Fast, secure, deduplicated backup program with content-addressed storage |
+| **resticprofile** | YAML orchestration wrapper around restic (profiles, hooks, scheduling) |
+| **Snapshot** | Immutable point-in-time copy identified by a unique hash |
+| **Repository** | Encrypted, deduplicated store of backup data; one per destination |
+| **Retention policy** | Rules for how many snapshots to keep before pruning |
+| **Prune** | Removal of pack files no longer referenced by any kept snapshot |
+| **Write-only key** | S3 credential that can add objects but never delete them — the host's ransomware guard |
+| **Object Lock (WORM)** | S3 feature preventing deletion/overwrite for a retention period |
+| **pg_dump / pg_dumpall --globals-only** | Per-database dump + cluster-wide roles, together restorable without cross-database escapes |
+| **mysqldump --single-transaction** | Consistent InnoDB dump without table locks |
+| **agent-restore** | Global alias for the Recovery Engine (`restore.sh`) |
+| **TIMESTAMP_COPY** | Conflict mode importing dumps into `<db>_restored_<ts>`, never touching live data |
+| **OVERWRITE** | Conflict mode replacing live databases — requires typed confirmation |
+| **Restore drill** | Scheduled non-interactive proof that backups actually restore |
+| **flock** | Host-wide lock serialising all GridBackup jobs |
+| **Healthchecks.io** | Dead-man's-switch monitoring: alerts when an expected ping never arrives |
+| **ntfy.sh** | Push notifications via simple HTTP POST |
 
 ---
 
