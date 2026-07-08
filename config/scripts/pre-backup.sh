@@ -2,21 +2,28 @@
 # =============================================================================
 # pre-backup.sh — Pre-flight Checks, DB Autodiscovery & Staging
 # =============================================================================
-# Executed by resticprofile's run-before hook before every backup snapshot.
+# Executed by resticprofile's backup.run-before hook before every snapshot.
 #
 # Responsibilities:
 #   1. Import runtime environment variables from /etc/resticprofile/.env
-#   2. Verify the host has sufficient free disk space to proceed safely
+#   2. Verify the filesystems we write to have sufficient free space
 #   3. Re-initialise a clean transient staging directory for database dumps
 #   4. Autodiscover running database containers via Docker label inspection
-#   5. Perform atomic logical dumps for PostgreSQL, MySQL, and MariaDB engines
-#   6. Alert on any database containers lacking the mandatory backup.db label
+#   5. Dump PostgreSQL / MySQL / MariaDB engines PER DATABASE so restores can
+#      target a single database without replaying a full-cluster dump
+#   6. Validate every dump (non-empty + engine completion marker)
+#   7. Alert on database containers lacking the mandatory backup.db label
+#
+# Staging layout (consumed by restore.sh — keep in sync):
+#   <container>__globals.pg.sql    pg_dumpall --globals-only (roles, tablespaces)
+#   <container>__<db>.pg.sql       pg_dump of one PostgreSQL database
+#   <container>__<db>.mysql.sql    mysqldump of one MySQL/MariaDB database
 #
 # Exit codes:
 #   0  — All pre-flight checks passed, backup can proceed
-#   1  — Disk space below MIN_FREE_DISK_PERCENT threshold
-#   2  — PostgreSQL dump failed or exceeded MAX_DB_DUMP_DURATION_MINUTES
-#   3  — MySQL / MariaDB dump failed or exceeded MAX_DB_DUMP_DURATION_MINUTES
+#   1  — Disk space below threshold
+#   2  — PostgreSQL dump failed, timed out, or failed validation
+#   3  — MySQL / MariaDB dump failed, timed out, or failed validation
 # =============================================================================
 set -euo pipefail
 
@@ -76,8 +83,146 @@ mkdir -p "${TEMPORARY_DUMP_DIR}"
 chmod 700 "${TEMPORARY_DUMP_DIR}"
 echo "Staging directory initialised: ${TEMPORARY_DUMP_DIR}"
 
+DUMP_TIMEOUT="${MAX_DB_DUMP_DURATION_MINUTES}m"
+
 # -----------------------------------------------------------------------------
-# 2. Complete Database Container Autodiscovery Grid
+# 2. Dump Validation
+# -----------------------------------------------------------------------------
+# A dump that exists but is empty or truncated must count as a failure —
+# otherwise a broken dump silently becomes the only "backup" of a database.
+validate_dump() {
+    local file="$1" marker="$2" what="$3"
+    if [ ! -s "$file" ]; then
+        echo "ERROR: Dump validation failed for ${what}: file is empty (${file})" >&2
+        return 1
+    fi
+    if [ -n "$marker" ] && ! tail -n 5 "$file" | grep -q "$marker"; then
+        echo "ERROR: Dump validation failed for ${what}: completion marker \
+'${marker}' missing — dump is likely truncated (${file})" >&2
+        return 1
+    fi
+    echo "  ✓ ${what} validated ($(du -sh "$file" | cut -f1))"
+}
+
+# -----------------------------------------------------------------------------
+# 3. Engine Dump Functions (per-database)
+# -----------------------------------------------------------------------------
+dump_postgres() {
+    local container="$1"
+    echo "Executing per-database PostgreSQL extraction for [$container]..."
+
+    local db_user
+    db_user=$(docker exec "$container" sh -c 'echo "${POSTGRES_USER:-postgres}"')
+
+    # Roles and tablespaces (cluster-wide objects)
+    local globals_file="${TEMPORARY_DUMP_DIR}/${container}__globals.pg.sql"
+    if ! timeout "$DUMP_TIMEOUT" docker exec "$container" \
+         pg_dumpall -U "$db_user" --globals-only > "$globals_file"; then
+        echo "ERROR: pg_dumpall --globals-only failed on container [$container]" >&2
+        exit 2
+    fi
+    validate_dump "$globals_file" "" "globals of [$container]" || exit 2
+
+    # Every non-template database, dumped individually
+    local databases
+    databases=$(docker exec "$container" psql -U "$db_user" -At \
+        -c "SELECT datname FROM pg_database WHERE NOT datistemplate;")
+
+    local db dump_file
+    for db in $databases; do
+        if ! [[ "$db" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+            echo "WARNING: Skipping database with unsupported name [$db] in \
+[$container] — rename it or dump it manually." >&2
+            continue
+        fi
+        # NOTE: no --create/--clean — the dump must stay database-agnostic
+        # (no CREATE DATABASE / \connect) so restore.sh can import it into a
+        # timestamped copy without touching the original database.
+        dump_file="${TEMPORARY_DUMP_DIR}/${container}__${db}.pg.sql"
+        if ! timeout "$DUMP_TIMEOUT" docker exec "$container" \
+             pg_dump -U "$db_user" "$db" > "$dump_file"; then
+            echo "ERROR: pg_dump failed or timed out for database [$db] on \
+container [$container]" >&2
+            exit 2
+        fi
+        validate_dump "$dump_file" "PostgreSQL database dump complete" \
+            "database [$db] of [$container]" || exit 2
+    done
+}
+
+dump_mysql() {
+    local container="$1"
+    echo "Executing per-database MySQL/MariaDB extraction for [$container]..."
+
+    # Modern MariaDB images ship `mariadb`/`mariadb-dump` and no longer provide
+    # the `mysql`/`mysqldump` names — detect which client exists in-container.
+    local client="mysql" dumper="mysqldump"
+    if ! docker exec "$container" sh -c 'command -v mysql' >/dev/null 2>&1; then
+        client="mariadb"; dumper="mariadb-dump"
+    fi
+
+    # Credentials are resolved INSIDE the container (root password lives in the
+    # container environment, never in the host .env). Fall back to socket auth.
+    local use_password=true
+    if ! docker exec "$container" sh -c \
+        "exec $client -uroot -p\"\${MYSQL_ROOT_PASSWORD:-\${MARIADB_ROOT_PASSWORD:-}}\" -N -e 'SELECT 1'" \
+        >/dev/null 2>&1; then
+        if docker exec "$container" "$client" -uroot -N -e "SELECT 1" >/dev/null 2>&1; then
+            use_password=false
+            echo "  ↪ Using unix-socket authentication for [$container]"
+        else
+            echo "ERROR: Cannot authenticate to MySQL/MariaDB in [$container] \
+(tried MYSQL_ROOT_PASSWORD/MARIADB_ROOT_PASSWORD env and socket auth)" >&2
+            exit 3
+        fi
+    fi
+
+    mysql_exec() {
+        # $1 = in-container command; auth args are provided as "$@", the client
+        # binaries as $CLIENT/$DUMPER, and the target database as $DB.
+        # (timeout lives here because it cannot wrap a shell function)
+        timeout "$DUMP_TIMEOUT" \
+        docker exec -e DB="${2:-}" -e CLIENT="$client" -e DUMPER="$dumper" \
+            -e USE_PW="$use_password" "$container" sh -c "
+            if [ \"\$USE_PW\" = true ]; then
+                set -- -uroot -p\"\${MYSQL_ROOT_PASSWORD:-\${MARIADB_ROOT_PASSWORD:-}}\"
+            else
+                set -- -uroot
+            fi
+            $1"
+    }
+
+    local databases
+    databases=$(mysql_exec 'exec "$CLIENT" "$@" -N -e "SHOW DATABASES"' 2>/dev/null \
+        | grep -vE '^(information_schema|performance_schema|sys|mysql)$' || true)
+
+    if [ -z "$databases" ]; then
+        echo "WARNING: No user databases found in [$container]; nothing to dump." >&2
+        return 0
+    fi
+
+    local db dump_file
+    for db in $databases; do
+        if ! [[ "$db" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]; then
+            echo "WARNING: Skipping database with unsupported name [$db] in \
+[$container] — rename it or dump it manually." >&2
+            continue
+        fi
+        dump_file="${TEMPORARY_DUMP_DIR}/${container}__${db}.mysql.sql"
+        if ! mysql_exec \
+             'exec "$DUMPER" "$@" --single-transaction --quick --routines --triggers --events "$DB"' \
+             "$db" > "$dump_file"; then
+            echo "ERROR: mysqldump failed or timed out for database [$db] on \
+container [$container]" >&2
+            exit 3
+        fi
+        validate_dump "$dump_file" "Dump completed" \
+            "database [$db] of [$container]" || exit 3
+    done
+}
+
+# -----------------------------------------------------------------------------
+# 4. Database Container Autodiscovery
 # -----------------------------------------------------------------------------
 ALL_CONTAINERS=$(docker ps --format "{{.Names}}")
 MUTED_WARNINGS=0
@@ -87,7 +232,7 @@ for CONTAINER in $ALL_CONTAINERS; do
     BACKUP_LABEL=$(docker inspect --format='{{index .Config.Labels "backup.db"}}' "$CONTAINER")
 
     # Match known database runtime image signatures (partial match is intentional)
-    if [[ "$IMAGE_NAME" =~ (postgres|postgres:|mysql|mysql:|mariadb|mariadb:) ]]; then
+    if [[ "$IMAGE_NAME" =~ (postgres|mysql|mariadb) ]]; then
 
         # ------------------------------------------------------------------
         # Guard Clause: Verify the container carries the explicit declaration
@@ -115,79 +260,13 @@ but lacks the required 'backup.db' label. Please label it with \
             continue
         fi
 
-        # ------------------------------------------------------------------
-        # 3. Parameterised Isolation & Dump Engines
-        # ------------------------------------------------------------------
         case "$BACKUP_LABEL" in
-
-            # ----------------------------------------------------------------
-            # PostgreSQL — transactional atomic cluster dump via pg_dumpall
-            # ----------------------------------------------------------------
             "postgres")
-                echo "Executing transactional atomic extraction for Postgres target [$CONTAINER]..."
-
-                # Resolve the database superuser; fall back to the default
-                DB_USER=$(docker inspect \
-                    --format='{{range .Config.Env}}{{.}} {{end}}' "$CONTAINER" \
-                    | tr ' ' '\n' \
-                    | grep '^POSTGRES_USER=' \
-                    | cut -d= -f2 \
-                    | head -n1)
-                DB_USER="${DB_USER:-postgres}"
-
-                DUMP_FILE="${TEMPORARY_DUMP_DIR}/${CONTAINER}_postgres.sql"
-
-                if ! timeout "${MAX_DB_DUMP_DURATION_MINUTES}m" \
-                     docker exec "$CONTAINER" pg_dumpall -U "$DB_USER" \
-                     > "$DUMP_FILE"; then
-                    echo "ERROR: PostgreSQL logical dump failed or timed out on \
-container [$CONTAINER]" >&2
-                    exit 2
-                fi
-
-                echo "PostgreSQL dump complete: ${DUMP_FILE} \
-($(du -sh "$DUMP_FILE" | cut -f1))"
+                dump_postgres "$CONTAINER"
                 ;;
-
-            # ----------------------------------------------------------------
-            # MySQL / MariaDB — non-blocking dump with single-transaction
-            # ----------------------------------------------------------------
             "mysql"|"mariadb")
-                echo "Executing locks-deferred application dump for \
-MySQL/MariaDB target [$CONTAINER]..."
-
-                DUMP_FILE="${TEMPORARY_DUMP_DIR}/${CONTAINER}_mysql.sql"
-
-                # Primary strategy: read root password from env inside the container
-                if ! timeout "${MAX_DB_DUMP_DURATION_MINUTES}m" \
-                     docker exec "$CONTAINER" \
-                     sh -c 'exec mysqldump \
-                         --all-databases \
-                         --single-transaction \
-                         --quick \
-                         -uroot \
-                         -p"${MYSQL_ROOT_PASSWORD:-${MARIADB_ROOT_PASSWORD:-}}"' \
-                     > "$DUMP_FILE" 2>/dev/null; then
-
-                    # Fallback: attempt without explicit password (unix socket auth)
-                    echo "Primary dump strategy failed; retrying with socket auth..." >&2
-                    if ! timeout "${MAX_DB_DUMP_DURATION_MINUTES}m" \
-                         docker exec "$CONTAINER" \
-                         mysqldump \
-                             --all-databases \
-                             --single-transaction \
-                             --quick \
-                         > "$DUMP_FILE"; then
-                        echo "ERROR: MySQL/MariaDB dump failed or timed out on \
-container [$CONTAINER]" >&2
-                        exit 3
-                    fi
-                fi
-
-                echo "MySQL/MariaDB dump complete: ${DUMP_FILE} \
-($(du -sh "$DUMP_FILE" | cut -f1))"
+                dump_mysql "$CONTAINER"
                 ;;
-
             *)
                 echo "WARNING: Container [$CONTAINER] has backup.db=${BACKUP_LABEL} \
 which is not a recognised engine. Skipping dump." >&2
