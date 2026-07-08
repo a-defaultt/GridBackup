@@ -222,56 +222,57 @@ container [$container]" >&2
 }
 
 # -----------------------------------------------------------------------------
-# 4. Database Container Autodiscovery
+# 4. Database Container Autodiscovery (label-first)
 # -----------------------------------------------------------------------------
-ALL_CONTAINERS=$(docker ps --format "{{.Names}}")
+# Pass 1: every container carrying a backup.db label is handled by its label,
+# regardless of image name (covers custom-built DB images).
+# Pass 2: unlabelled containers whose image LOOKS like a database engine only
+# trigger a warning — detection heuristics never decide what gets dumped.
+LABELLED_CONTAINERS=$(docker ps --filter "label=backup.db" --format "{{.Names}}")
 MUTED_WARNINGS=0
 
-for CONTAINER in $ALL_CONTAINERS; do
-    IMAGE_NAME=$(docker inspect --format='{{.Config.Image}}' "$CONTAINER")
+for CONTAINER in $LABELLED_CONTAINERS; do
     BACKUP_LABEL=$(docker inspect --format='{{index .Config.Labels "backup.db"}}' "$CONTAINER")
 
-    # Match known database runtime image signatures (partial match is intentional)
-    if [[ "$IMAGE_NAME" =~ (postgres|mysql|mariadb) ]]; then
+    case "$BACKUP_LABEL" in
+        "postgres")
+            dump_postgres "$CONTAINER"
+            ;;
+        "mysql"|"mariadb")
+            dump_mysql "$CONTAINER"
+            ;;
+        "skip")
+            echo "Container [$CONTAINER] explicitly opted out via backup.db=skip. Skipping."
+            ;;
+        *)
+            echo "WARNING: Container [$CONTAINER] has backup.db=${BACKUP_LABEL} \
+which is not a recognised engine. Skipping dump." >&2
+            ;;
+    esac
+done
 
-        # ------------------------------------------------------------------
-        # Guard Clause: Verify the container carries the explicit declaration
-        # ------------------------------------------------------------------
-        if [ -z "$BACKUP_LABEL" ] || [ "$BACKUP_LABEL" == "<no value>" ]; then
-            echo "WARNING: Untagged database engine discovered in container [$CONTAINER]. \
+# Image-signature scan for UNLABELLED database lookalikes (warn-only).
+DB_IMAGE_REGEX='(^|[/_.-])(postgres(ql)?|mysql|mariadb)([:@_.-]|$)'
+ALL_CONTAINERS=$(docker ps --format "{{.Names}}")
+
+for CONTAINER in $ALL_CONTAINERS; do
+    grep -qx "$CONTAINER" <<< "$LABELLED_CONTAINERS" && continue
+    IMAGE_NAME=$(docker inspect --format='{{.Config.Image}}' "$CONTAINER")
+
+    if [[ "$IMAGE_NAME" =~ $DB_IMAGE_REGEX ]]; then
+        echo "WARNING: Untagged database engine discovered in container [$CONTAINER]. \
 Backup state is unknown!" >&2
 
-            curl -s \
-                 -H "Title: UNPROTECTED DATABASE FOUND" \
-                 -H "Priority: high" \
-                 -H "Tags: warning,database" \
-                 -d "Container [$CONTAINER] matches a database image signature \
-but lacks the required 'backup.db' label. Please label it with \
+        curl -s \
+             -H "Title: UNPROTECTED DATABASE FOUND" \
+             -H "Priority: high" \
+             -H "Tags: warning,database" \
+             -d "Container [$CONTAINER] (image: ${IMAGE_NAME}) matches a database \
+image signature but lacks the required 'backup.db' label. Please label it with \
 'backup.db=postgres|mysql|mariadb' or 'backup.db=skip' to silence this alert." \
-                 "${NOTIFY_WEBHOOK_URL}" || true
+             "${NOTIFY_WEBHOOK_URL}" || true
 
-            MUTED_WARNINGS=$((MUTED_WARNINGS + 1))
-            continue
-        fi
-
-        # Skip containers that have been explicitly opted out
-        if [ "$BACKUP_LABEL" == "skip" ]; then
-            echo "Container [$CONTAINER] explicitly opted out via backup.db=skip. Skipping."
-            continue
-        fi
-
-        case "$BACKUP_LABEL" in
-            "postgres")
-                dump_postgres "$CONTAINER"
-                ;;
-            "mysql"|"mariadb")
-                dump_mysql "$CONTAINER"
-                ;;
-            *)
-                echo "WARNING: Container [$CONTAINER] has backup.db=${BACKUP_LABEL} \
-which is not a recognised engine. Skipping dump." >&2
-                ;;
-        esac
+        MUTED_WARNINGS=$((MUTED_WARNINGS + 1))
     fi
 done
 
@@ -279,5 +280,30 @@ if [ "$MUTED_WARNINGS" -gt 0 ]; then
     echo "WARNING: ${MUTED_WARNINGS} unlabelled database container(s) detected. \
 Review notifications." >&2
 fi
+
+# -----------------------------------------------------------------------------
+# 5. Mount-Boundary Guard
+# -----------------------------------------------------------------------------
+# The backup runs with one-file-system enabled, so any filesystem MOUNTED
+# BELOW a source path is silently skipped. Surface that loudly instead of
+# letting a data disk vanish from backups unnoticed.
+BACKUP_SOURCES=("/var/lib/docker/volumes" "/opt" "/etc")
+
+for SRC in "${BACKUP_SOURCES[@]}"; do
+    [ -d "$SRC" ] || continue
+    NESTED=$(findmnt -rn -o TARGET | awk -v src="$SRC/" 'index($0, src) == 1' || true)
+    if [ -n "$NESTED" ]; then
+        echo "WARNING: Nested mount(s) under [$SRC] will be SKIPPED by \
+one-file-system: $(echo "$NESTED" | tr '\n' ' ')" >&2
+        curl -s \
+             -H "Title: BACKUP SOURCE HAS NESTED MOUNTS" \
+             -H "Priority: high" \
+             -H "Tags: warning,floppy_disk" \
+             -d "These filesystems are mounted below backup source [$SRC] and \
+are EXCLUDED by the one-file-system safety setting: ${NESTED}
+Add them as explicit sources in profiles.yaml if they must be backed up." \
+             "${NOTIFY_WEBHOOK_URL}" || true
+    fi
+done
 
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Pre-backup processing successfully finished."

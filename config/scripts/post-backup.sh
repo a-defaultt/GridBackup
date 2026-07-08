@@ -33,6 +33,7 @@ fi
 
 PROFILE="${PROFILE_NAME:-unknown}"
 TIMESTAMP="[$(date +'%Y-%m-%d %H:%M:%S')]"
+AGENT_VERSION=$(cat /etc/resticprofile/VERSION 2>/dev/null || echo "dev")
 
 # notify <title> <priority> <tags> <body>
 notify() {
@@ -45,10 +46,38 @@ notify() {
          "${NOTIFY_WEBHOOK_URL}" >/dev/null || true
 }
 
+# Per-profile healthcheck URLs (HEALTHCHECKS_IO_URL_LOCAL / _CLOUD / _GDRIVE)
+# fall back to the shared HEALTHCHECKS_IO_URL. Without per-profile checks, a
+# daily success ping from one profile masks another profile dying forever.
+healthchecks_url() {
+    local suffix var
+    suffix=$(echo "$PROFILE" | tr '[:lower:]-' '[:upper:]_' | tr -cd 'A-Z0-9_')
+    var="HEALTHCHECKS_IO_URL_${suffix}"
+    echo "${!var:-${HEALTHCHECKS_IO_URL:-}}"
+}
+
 ping_healthchecks() {
     # $1 = "" (success) or "/fail"
-    [ -n "${HEALTHCHECKS_IO_URL:-}" ] || return 0
-    curl -fsS --retry 3 --max-time 30 "${HEALTHCHECKS_IO_URL}$1" >/dev/null || true
+    local url; url=$(healthchecks_url)
+    [ -n "$url" ] || return 0
+    curl -fsS --retry 3 --max-time 30 "${url}$1" >/dev/null || true
+}
+
+# Prometheus node_exporter textfile metrics — written only when the collector
+# directory exists (or NODE_EXPORTER_TEXTFILE_DIR points somewhere).
+write_metrics() {
+    # $1 = 1 (success) | 0 (failure)
+    local dir="${NODE_EXPORTER_TEXTFILE_DIR:-/var/lib/node_exporter/textfile_collector}"
+    [ -d "$dir" ] || return 0
+    local out="${dir}/gridbackup_${PROFILE}.prom"
+    {
+        echo "# HELP gridbackup_last_run_timestamp_seconds Unix time of the last backup run"
+        echo "# TYPE gridbackup_last_run_timestamp_seconds gauge"
+        echo "gridbackup_last_run_timestamp_seconds{profile=\"${PROFILE}\"} $(date +%s)"
+        echo "# HELP gridbackup_last_run_success Whether the last backup run succeeded"
+        echo "# TYPE gridbackup_last_run_success gauge"
+        echo "gridbackup_last_run_success{profile=\"${PROFILE}\"} $1"
+    } > "${out}.tmp" && mv "${out}.tmp" "$out"
 }
 
 case "$EVENT" in
@@ -56,6 +85,7 @@ case "$EVENT" in
     success)
         echo "${TIMESTAMP} SUCCESS: Profile [${PROFILE}] completed cleanly."
         ping_healthchecks ""
+        write_metrics 1
 
         # Metadata is best-effort: a hiccup here must never fail the hook.
         SNAPSHOT_ID=$(resticprofile --config "$RP_CONFIG" --name "$PROFILE" \
@@ -69,6 +99,7 @@ case "$EVENT" in
 Status: SUCCESS
 Profile: ${PROFILE}
 Snapshot ID: ${SNAPSHOT_ID}
+Agent Version: ${AGENT_VERSION}
 Completed At: $(date +'%Y-%m-%d %H:%M %Z')"
         ;;
 
@@ -76,6 +107,7 @@ Completed At: $(date +'%Y-%m-%d %H:%M %Z')"
         echo "${TIMESTAMP} CRITICAL: Profile [${PROFILE}] reported failure \
 (Exit: ${ERROR_EXIT_CODE:-unknown})" >&2
         ping_healthchecks "/fail"
+        write_metrics 0
 
         notify "BACKUP FAILED - ${CLIENT_NAME:-GridBackup}" \
                "5" \
