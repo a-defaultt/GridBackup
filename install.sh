@@ -2,7 +2,7 @@
 # =============================================================================
 # install.sh — Idempotent System Installer & Supervisor
 # =============================================================================
-# Installs and configures the client backup agent on any Debian/Ubuntu-family
+# Installs and configures the GridBackup agent on any Debian/Ubuntu-family
 # or RHEL/Fedora-family host running systemd and Docker.
 #
 # This script is fully IDEMPOTENT — safe to re-run after configuration
@@ -10,22 +10,25 @@
 #
 # What it does:
 #   1. Validates the required host primitives are present (curl, jq, docker …)
-#   2. Downloads and installs restic + resticprofile if not already present
+#   2. Downloads, checksum-verifies, and installs restic + resticprofile
+#      (upgrades in place when the pinned version changes)
 #   3. Copies config files into /etc/resticprofile/ with correct permissions
 #   4. Deploys .env from local .env file (or .env.template as a first-run stub)
 #   5. Generates systemd template service + per-profile timer units
-#   6. Enables and starts the local (02:00) and cloud (04:00) backup timers
+#      (backup runs are serialised host-wide via flock)
+#   6. Enables the local (02:00) and cloud (04:00) backup timers, plus
+#      integrity-check timers (weekly local, monthly cloud)
+#   7. Enables the gdrive (05:00) timer ONLY when opted in via .env
+#      (ENABLE_GDRIVE=true or a non-empty GDRIVE_REMOTE)
 #
 # Usage:
 #   sudo ./install.sh
-#
-# Requirements:
-#   - Root / sudo access
-#   - systemd-based Linux distribution
-#   - Docker installed and daemon running
-#   - Internet access for binary downloads (or pre-placed binaries in PATH)
 # =============================================================================
 set -euo pipefail
+
+RESTIC_VERSION="0.17.0"
+RESTICPROFILE_VERSION="0.31.0"
+LOCK_FILE="/run/gridbackup.lock"
 
 # =============================================================================
 # 0. Privilege Guard
@@ -37,15 +40,53 @@ fi
 
 echo ""
 echo "╔══════════════════════════════════════════════════════════════════╗"
-echo "║       Client Backup Agent — System Installer                    ║"
+echo "║       GridBackup Agent — System Installer                        ║"
 echo "╚══════════════════════════════════════════════════════════════════╝"
 echo ""
 
 # =============================================================================
-# 1. Dependency Validation Grid
+# 1. Environment Introspection & Dependency Validation
 # =============================================================================
 echo "--- [1/6] Validating host dependencies..."
-DEPENDENCIES=(curl jq docker sed grep awk bzip2)
+
+# Read the effective .env (deployed one wins; local one on first install) so
+# feature gates like gdrive are known before we lay anything down.
+EFFECTIVE_ENV=""
+if [ -f /etc/resticprofile/.env ]; then
+    EFFECTIVE_ENV="/etc/resticprofile/.env"
+elif [ -f .env ]; then
+    EFFECTIVE_ENV=".env"
+fi
+GDRIVE_ENABLED=false
+if [ -n "$EFFECTIVE_ENV" ]; then
+    GDRIVE_VERDICT=$(
+        set -a
+        # shellcheck disable=SC1090
+        . "$EFFECTIVE_ENV" >/dev/null 2>&1 || true
+        set +a
+        # Opt in explicitly, or implicitly by configuring a remote —
+        # an explicit ENABLE_GDRIVE=false always wins.
+        if [ "${ENABLE_GDRIVE:-}" = "true" ]; then
+            echo enabled
+        elif [ -z "${ENABLE_GDRIVE:-}" ] && [ -n "${GDRIVE_REMOTE:-}" ]; then
+            echo enabled
+        fi
+    )
+    [ "$GDRIVE_VERDICT" = "enabled" ] && GDRIVE_ENABLED=true
+fi
+
+case "$(uname -m)" in
+    x86_64)          ARCH="amd64" ;;
+    aarch64|arm64)   ARCH="arm64" ;;
+    *)
+        echo "ERROR: Unsupported architecture: $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+echo "  ✓ architecture: $ARCH"
+
+DEPENDENCIES=(curl jq docker sed grep awk bzip2 flock sha256sum tar)
+$GDRIVE_ENABLED && DEPENDENCIES+=(rclone)
 
 for CMD in "${DEPENDENCIES[@]}"; do
     if ! command -v "$CMD" &>/dev/null; then
@@ -57,39 +98,60 @@ for CMD in "${DEPENDENCIES[@]}"; do
 done
 
 # =============================================================================
-# 2. Binary Acquisition — restic + resticprofile
+# 2. Binary Acquisition — restic + resticprofile (checksum-verified)
 # =============================================================================
 echo ""
 echo "--- [2/6] Deploying backup engine binaries..."
 
-RESTIC_VERSION="0.17.0"
-RESTICPROFILE_VERSION="0.31.0"
+WORKDIR=$(mktemp -d /tmp/gridbackup-install.XXXXXX)
+trap 'rm -rf "$WORKDIR"' EXIT
 
-ARCH="amd64"  # Adjust to arm64 if deploying on ARM hardware
+# verify_and_extract <url> <sums-url> <artifact-name>
+# Downloads artifact + checksum manifest into WORKDIR and verifies.
+fetch_verified() {
+    local url="$1" sums_url="$2" artifact="$3"
+    curl -fsSL "$url" -o "${WORKDIR}/${artifact}"
+    curl -fsSL "$sums_url" -o "${WORKDIR}/${artifact}.sums"
+    ( cd "$WORKDIR" && grep " ${artifact}\$" "${artifact}.sums" | sha256sum -c --quiet - ) || {
+        echo "ERROR: Checksum verification FAILED for ${artifact}. Aborting." >&2
+        exit 1
+    }
+    echo "  ✓ checksum verified: ${artifact}"
+}
 
 # --- restic -----------------------------------------------------------------
-if command -v restic &>/dev/null; then
+INSTALLED_RESTIC=""
+command -v restic &>/dev/null && \
     INSTALLED_RESTIC=$(restic version 2>/dev/null | awk '{print $2}' | head -n1)
-    echo "  ✓ restic already installed (version: ${INSTALLED_RESTIC})"
+
+if [ "$INSTALLED_RESTIC" == "$RESTIC_VERSION" ]; then
+    echo "  ✓ restic ${RESTIC_VERSION} already installed"
 else
-    echo "  ↓ Downloading restic v${RESTIC_VERSION}..."
-    curl -fsSL \
-        "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_${ARCH}.bz2" \
-        | bunzip2 > /usr/local/bin/restic
-    chmod +x /usr/local/bin/restic
+    [ -n "$INSTALLED_RESTIC" ] && \
+        echo "  ↑ Upgrading restic ${INSTALLED_RESTIC} → ${RESTIC_VERSION}..."
+    ARTIFACT="restic_${RESTIC_VERSION}_linux_${ARCH}.bz2"
+    BASE="https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}"
+    fetch_verified "${BASE}/${ARTIFACT}" "${BASE}/SHA256SUMS" "$ARTIFACT"
+    bunzip2 -c "${WORKDIR}/${ARTIFACT}" > "${WORKDIR}/restic"
+    install -m 0755 "${WORKDIR}/restic" /usr/local/bin/restic
     echo "  ✓ restic v${RESTIC_VERSION} installed to /usr/local/bin/restic"
 fi
 
 # --- resticprofile -----------------------------------------------------------
-if command -v resticprofile &>/dev/null; then
-    INSTALLED_RP=$(resticprofile version 2>/dev/null | head -n1)
-    echo "  ✓ resticprofile already installed (${INSTALLED_RP})"
+INSTALLED_RP=""
+command -v resticprofile &>/dev/null && \
+    INSTALLED_RP=$(resticprofile version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)
+
+if [ "$INSTALLED_RP" == "$RESTICPROFILE_VERSION" ]; then
+    echo "  ✓ resticprofile ${RESTICPROFILE_VERSION} already installed"
 else
-    echo "  ↓ Downloading resticprofile v${RESTICPROFILE_VERSION}..."
-    curl -fsSL \
-        "https://github.com/creativeprojects/resticprofile/releases/download/v${RESTICPROFILE_VERSION}/resticprofile_${RESTICPROFILE_VERSION}_linux_${ARCH}.tar.gz" \
-        | tar -xz -C /usr/local/bin/ resticprofile
-    chmod +x /usr/local/bin/resticprofile
+    [ -n "$INSTALLED_RP" ] && \
+        echo "  ↑ Upgrading resticprofile ${INSTALLED_RP} → ${RESTICPROFILE_VERSION}..."
+    ARTIFACT="resticprofile_${RESTICPROFILE_VERSION}_linux_${ARCH}.tar.gz"
+    BASE="https://github.com/creativeprojects/resticprofile/releases/download/v${RESTICPROFILE_VERSION}"
+    fetch_verified "${BASE}/${ARTIFACT}" "${BASE}/checksums.txt" "$ARTIFACT"
+    tar -xz -C "$WORKDIR" -f "${WORKDIR}/${ARTIFACT}" resticprofile
+    install -m 0755 "${WORKDIR}/resticprofile" /usr/local/bin/resticprofile
     echo "  ✓ resticprofile v${RESTICPROFILE_VERSION} installed to /usr/local/bin/resticprofile"
 fi
 
@@ -102,9 +164,11 @@ echo "--- [3/6] Provisioning configuration directories..."
 mkdir -p /etc/resticprofile/scripts
 mkdir -p /var/tmp/backup_stage
 chmod 700 /var/tmp/backup_stage
+mkdir -p /var/log/gridbackup
 
 echo "  ✓ /etc/resticprofile/scripts"
 echo "  ✓ /var/tmp/backup_stage (mode 700)"
+echo "  ✓ /var/log/gridbackup"
 
 # Copy configuration modules — overwrite to apply any updates
 cp -f config/profiles.yaml  /etc/resticprofile/profiles.yaml
@@ -121,8 +185,20 @@ echo "  ✓ profiles.yaml, excludes, and hook scripts deployed"
 
 # Link the recovery framework globally for immediate access during emergencies
 ln -sf /etc/resticprofile/scripts/restore.sh /usr/local/bin/agent-restore
-chmod +x /usr/local/bin/agent-restore
+chmod +x /etc/resticprofile/scripts/restore.sh
 echo "  ✓ agent-restore global alias → /etc/resticprofile/scripts/restore.sh"
+
+# Log rotation for the recovery engine log
+cat << 'EOF' > /etc/logrotate.d/gridbackup
+/var/log/gridbackup/*.log {
+    weekly
+    rotate 8
+    compress
+    missingok
+    notifempty
+}
+EOF
+echo "  ✓ logrotate policy installed (/etc/logrotate.d/gridbackup)"
 
 # =============================================================================
 # 4. Environment File Injection
@@ -154,13 +230,15 @@ fi
 echo ""
 echo "--- [5/6] Generating systemd service and timer units..."
 
-# --- Template service unit (parameterised by profile name via %i/%I) --------
-cat << 'EOF' > /etc/systemd/system/resticprofile-backup@.service
+# --- Backup service template (parameterised by profile name via %i/%I) ------
+# flock serialises all profiles host-wide: the cloud run can never race the
+# local run's staging directory (dumps are wiped and re-created per run).
+cat << EOF > /etc/systemd/system/resticprofile-backup@.service
 [Unit]
-Description=Resticprofile Backup Agent (Profile: %I)
-Documentation=https://github.com/creativeprojects/resticprofile
+Description=GridBackup Backup Agent (Profile: %I)
+Documentation=https://github.com/a-defaultt/GridBackup
 After=network-online.target docker.service
-Wants=network-online.target
+Wants=network-online.target docker.service
 
 [Service]
 Type=oneshot
@@ -169,37 +247,81 @@ MemoryMax=2G
 CPUQuota=40%
 # Load secrets from the environment file
 EnvironmentFile=-/etc/resticprofile/.env
-# Run the backup for the specified profile
-ExecStart=/usr/local/bin/resticprofile \
-    --config /etc/resticprofile/profiles.yaml \
-    --name %i \
+# Serialise all GridBackup jobs host-wide, then run the profile backup
+ExecStart=/usr/bin/flock ${LOCK_FILE} /usr/local/bin/resticprofile \\
+    --config /etc/resticprofile/profiles.yaml \\
+    --name %i \\
     backup
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=resticprofile-%i
 User=root
-# Restart on transient failures; do not restart on non-zero exit (backup error)
 Restart=no
 EOF
 
-# --- Template timer unit (schedule is set per instance below) ---------------
-cat << 'EOF' > /etc/systemd/system/resticprofile-backup@.timer
+# --- Integrity check service template ----------------------------------------
+cat << EOF > /etc/systemd/system/resticprofile-check@.service
 [Unit]
-Description=Resticprofile Backup Schedule (Profile: %I)
-Documentation=https://github.com/creativeprojects/resticprofile
+Description=GridBackup Repository Integrity Check (Profile: %I)
+Documentation=https://github.com/a-defaultt/GridBackup
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+MemoryMax=2G
+CPUQuota=40%
+EnvironmentFile=-/etc/resticprofile/.env
+ExecStart=/usr/bin/flock ${LOCK_FILE} /usr/local/bin/resticprofile \\
+    --config /etc/resticprofile/profiles.yaml \\
+    --name %i \\
+    check
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=resticprofile-check-%i
+User=root
+Restart=no
+EOF
+
+echo "  ✓ resticprofile-backup@.service"
+echo "  ✓ resticprofile-check@.service"
+
+# write_timer <unit-file> <description> <schedule>
+write_timer() {
+    cat > "$1" << UNITEOF
+[Unit]
+Description=$2
+Documentation=https://github.com/a-defaultt/GridBackup
 
 [Timer]
-# OnCalendar will be overridden per-instance by the sed commands below
-OnCalendar=daily
+OnCalendar=$3
 Persistent=true
 RandomizedDelaySec=5min
 
 [Install]
 WantedBy=timers.target
-EOF
+UNITEOF
+}
 
-echo "  ✓ resticprofile-backup@.service"
-echo "  ✓ resticprofile-backup@.timer"
+# Backup timers:
+#   local  — Daily at 02:00 local time (fast on-disk snapshot)
+#   cloud  — Daily at 04:00 local time (S3 upload; serialised behind local)
+#   gdrive — Daily at 05:00 local time (opt-in)
+write_timer /etc/systemd/system/resticprofile-backup@local.timer \
+    "GridBackup Schedule (local)"  "*-*-* 02:00:00"
+write_timer /etc/systemd/system/resticprofile-backup@cloud.timer \
+    "GridBackup Schedule (cloud)"  "*-*-* 04:00:00"
+write_timer /etc/systemd/system/resticprofile-backup@gdrive.timer \
+    "GridBackup Schedule (gdrive)" "*-*-* 05:00:00"
+
+# Integrity-check timers: weekly for local, monthly for cloud
+write_timer /etc/systemd/system/resticprofile-check@local.timer \
+    "GridBackup Integrity Check (local)" "Sun *-*-* 06:00:00"
+write_timer /etc/systemd/system/resticprofile-check@cloud.timer \
+    "GridBackup Integrity Check (cloud)" "*-*-01 06:30:00"
+
+echo "  ✓ backup timers written (local 02:00, cloud 04:00, gdrive 05:00)"
+echo "  ✓ check timers written (local weekly Sun 06:00, cloud monthly 06:30)"
 
 systemctl daemon-reload
 
@@ -209,53 +331,27 @@ systemctl daemon-reload
 echo ""
 echo "--- [6/6] Enabling and activating backup timers..."
 
-# Create discrete, per-profile copies of the timer so each can hold its
-# own OnCalendar value without colliding through the template mechanism.
-#
-# local  — Daily at 02:00 local time (fast on-disk snapshot)
-# cloud  — Daily at 04:00 local time (S3 upload; after local completes)
+enable_timer()  { systemctl enable --now "$1" >/dev/null 2>&1; echo "  ✓ $1 — enabled"; }
+disable_timer() { systemctl disable --now "$1" >/dev/null 2>&1 || true; }
 
-for PROFILE in local cloud; do
-    TIMER_FILE="/etc/systemd/system/resticprofile-backup@${PROFILE}.timer"
-    # Write a dedicated timer file for each profile
-    SCHEDULE="*-*-* 02:00:00"
-    [ "$PROFILE" == "cloud" ] && SCHEDULE="*-*-* 04:00:00"
+enable_timer resticprofile-backup@local.timer
+enable_timer resticprofile-backup@cloud.timer
+enable_timer resticprofile-check@local.timer
+enable_timer resticprofile-check@cloud.timer
 
-    cat > "$TIMER_FILE" << UNITEOF
-[Unit]
-Description=Resticprofile Backup Schedule (Profile: ${PROFILE})
-Documentation=https://github.com/creativeprojects/resticprofile
-
-[Timer]
-OnCalendar=${SCHEDULE}
-Persistent=true
-RandomizedDelaySec=5min
-
-[Install]
-WantedBy=timers.target
-UNITEOF
-
-    echo "  ✓ Timer for '${PROFILE}' set to: ${SCHEDULE}"
-done
-
-systemctl daemon-reload
-
-# Stop existing timers before re-enabling (safe no-op if not running)
-systemctl stop  "resticprofile-backup@local.timer" 2>/dev/null || true
-systemctl stop  "resticprofile-backup@cloud.timer" 2>/dev/null || true
-
-systemctl enable --now resticprofile-backup@local.timer
-systemctl enable --now resticprofile-backup@cloud.timer
-
-echo "  ✓ resticprofile-backup@local.timer — enabled (02:00 daily)"
-echo "  ✓ resticprofile-backup@cloud.timer — enabled (04:00 daily)"
+if $GDRIVE_ENABLED; then
+    enable_timer resticprofile-backup@gdrive.timer
+else
+    disable_timer resticprofile-backup@gdrive.timer
+    echo "  ○ gdrive timer disabled (set ENABLE_GDRIVE=true or GDRIVE_REMOTE in .env to opt in)"
+fi
 
 # =============================================================================
 # Summary
 # =============================================================================
 echo ""
 echo "╔══════════════════════════════════════════════════════════════════╗"
-echo "║   Installation Completed Successfully                           ║"
+echo "║   Installation Completed Successfully                            ║"
 echo "╚══════════════════════════════════════════════════════════════════╝"
 echo ""
 echo "  Next steps:"
