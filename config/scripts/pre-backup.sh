@@ -24,8 +24,10 @@ set -euo pipefail
 # 0. Import Environment Directives
 # -----------------------------------------------------------------------------
 if [ -f /etc/resticprofile/.env ]; then
-    # shellcheck disable=SC2046
-    export $(grep -v '^#' /etc/resticprofile/.env | xargs)
+    set -a
+    # shellcheck disable=SC1091
+    source /etc/resticprofile/.env
+    set +a
 fi
 
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting pre-backup procedures..."
@@ -33,16 +35,40 @@ echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting pre-backup procedures..."
 # -----------------------------------------------------------------------------
 # 1. Host Infrastructure Safety Verification
 # -----------------------------------------------------------------------------
-FREE_SPACE_PCT=$(df -h / | awk 'NR==2 {print $5}' | sed 's/%//')
+# Check every filesystem the backup writes to: the dump staging area and the
+# local restic repository. A path that does not exist yet is checked via its
+# nearest existing parent.
 USED_THRESHOLD=$((100 - MIN_FREE_DISK_PERCENT))
+MIN_FREE_GB="${MIN_FREE_DISK_GB:-5}"
 
-if [ "$FREE_SPACE_PCT" -gt "$USED_THRESHOLD" ]; then
-    echo "CRITICAL ERROR: Host storage space has fallen below critical threshold \
-(${MIN_FREE_DISK_PERCENT}% free). Aborting backup sequence." >&2
-    exit 1
+check_disk_capacity() {
+    local path="$1"
+    local probe="$path"
+    while [ ! -e "$probe" ]; do
+        probe=$(dirname "$probe")
+    done
+
+    local used_pct avail_gb
+    used_pct=$(df -P "$probe" | awk 'NR==2 {gsub("%","",$5); print $5}')
+    avail_gb=$(df -PBG "$probe" | awk 'NR==2 {gsub("G","",$4); print $4}')
+
+    if [ "$used_pct" -gt "$USED_THRESHOLD" ]; then
+        echo "CRITICAL ERROR: Filesystem hosting [$path] is ${used_pct}% full \
+(requires at least ${MIN_FREE_DISK_PERCENT}% free). Aborting backup sequence." >&2
+        exit 1
+    fi
+    if [ "$avail_gb" -lt "$MIN_FREE_GB" ]; then
+        echo "CRITICAL ERROR: Filesystem hosting [$path] has only ${avail_gb}G \
+available (requires at least ${MIN_FREE_GB}G). Aborting backup sequence." >&2
+        exit 1
+    fi
+    echo "Disk safety check passed for [$path]: ${used_pct}% used, ${avail_gb}G available"
+}
+
+check_disk_capacity "${TEMPORARY_DUMP_DIR}"
+if [ -n "${LOCAL_REPO_PATH:-}" ]; then
+    check_disk_capacity "${LOCAL_REPO_PATH}"
 fi
-
-echo "Disk safety check passed: ${FREE_SPACE_PCT}% used (threshold: ${USED_THRESHOLD}%)"
 
 # Reinitialise the transient staging area safely
 rm -rf "${TEMPORARY_DUMP_DIR}"

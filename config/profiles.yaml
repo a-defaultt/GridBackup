@@ -2,8 +2,16 @@
 # =============================================================================
 # Resticprofile Orchestration Blueprint — v2
 # =============================================================================
-# Profiles: base (shared), local (fast on-disk), cloud (S3 immutable vault)
-# All secrets are injected at runtime via /etc/resticprofile/.env
+# Profiles: base (shared), local (fast on-disk), cloud (S3 immutable vault),
+#           gdrive (rclone-backed, opt-in)
+# All secrets are injected at runtime via /etc/resticprofile/.env — loaded both
+# by systemd (EnvironmentFile) and by resticprofile itself (env-file) so that
+# manual runbook commands work identically to scheduled ones.
+#
+# IMPORTANT: hook scripts are declared inside the `backup:` section, NOT at the
+# profile root. Profile-root hooks run around EVERY restic command (snapshots,
+# check, restore, ...) which would re-dump databases and wipe staging on any
+# read-only operation.
 # =============================================================================
 version: "2"
 
@@ -14,8 +22,6 @@ global:
   ionice-level: 6        # Lowest priority within best-effort
   # Reduce CPU scheduling priority
   nice: 10
-  # Enable automatic compression across all profiles
-  restic-arguments: "--compression auto"
 
 profiles:
 
@@ -24,18 +30,18 @@ profiles:
   # Inherited by all concrete profiles; never invoked directly.
   # ---------------------------------------------------------------------------
   base:
-    password-env: "RESTIC_PASSWORD"
-
-    env:
-      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID}"
-      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY}"
-
-    # Lifecycle hook scripts executed around every backup run
-    run-before: "bash /etc/resticprofile/scripts/pre-backup.sh"
-    run-after: "bash /etc/resticprofile/scripts/post-backup.sh success"
-    run-after-fail: "bash /etc/resticprofile/scripts/post-backup.sh failure"
+    # Load client configuration + secrets (RESTIC_PASSWORD, AWS_*) for every
+    # invocation, scheduled or manual.
+    env-file: "/etc/resticprofile/.env"
 
     backup:
+      # Lifecycle hooks — scoped to the backup command only.
+      run-before: "bash /etc/resticprofile/scripts/pre-backup.sh"
+      run-after: "bash /etc/resticprofile/scripts/post-backup.sh success"
+      run-after-fail: "bash /etc/resticprofile/scripts/post-backup.sh failure"
+      # Staging cleanup must run whether the backup succeeded or failed.
+      run-finally: "bash /etc/resticprofile/scripts/post-backup.sh finally"
+
       source:
         - "/var/lib/docker/volumes"   # Named Docker volume data
         - "/opt"                       # Application installations
@@ -69,16 +75,29 @@ profiles:
 
   # ---------------------------------------------------------------------------
   # cloud — Ransomware-Proof Remote S3 Immutable Vault
-  # Uploaded to object-locked S3 bucket; lighter retention for cost control.
+  # Uploaded with WRITE-ONLY credentials: the host can add snapshots but can
+  # never delete them, so stolen host credentials cannot destroy the vault.
+  # Retention/prune for this repository is an ADMIN-SIDE task executed from a
+  # trusted machine with a separate privileged key (see README runbook).
   # ---------------------------------------------------------------------------
   cloud:
     inherit: "base"
     repository: "${REMOTE_S3_REPO}"
 
+    check: {}                # Structural check only (no data egress)
+
+  # ---------------------------------------------------------------------------
+  # gdrive — Google Drive / Generic Cloud via Rclone (opt-in)
+  # Only scheduled when GDRIVE_REMOTE is configured in .env (see install.sh).
+  # ---------------------------------------------------------------------------
+  gdrive:
+    inherit: "base"
+    repository: "rclone:${GDRIVE_REMOTE}:${GDRIVE_PATH}"
+
     retention:
       before-backup: false
       after-backup: true
-      keep-daily: 7        # One week of daily cloud snapshots
-      keep-weekly: 4       # Four weeks of weekly cloud snapshots
-      keep-monthly: 2      # Two months of monthly cloud snapshots
+      keep-daily: 7
+      keep-weekly: 4
+      keep-monthly: 2
       prune: true
