@@ -157,12 +157,17 @@ Combine with S3 Object Lock (compliance mode) for defence in depth.
 | RAM | 512 MB free during backup window |
 | Disk | Enough local free space for database dumps (`MIN_FREE_DISK_PERCENT` / `MIN_FREE_DISK_GB`) |
 
-### Required host tools (validated by installer)
+### Required host tools (auto-installed by the installer when missing)
 
 ```
-curl  jq  docker  sed  grep  awk  bzip2  flock  sha256sum  tar
-rclone   (only when the gdrive destination is enabled)
+curl  jq  docker  sed  grep  awk  bzip2  gzip  flock  sha256sum  tar
+findmnt  hostname  rclone  logrotate  openssl  fuse3  ca-certificates
 ```
+
+The installer detects apt/dnf/yum and installs anything missing — a bare
+minimal Debian/RHEL image becomes fully operational in one run. The only
+hard prerequisite that cannot be auto-installed is **systemd** itself
+(checked explicitly with a clear error).
 
 ### External accounts
 

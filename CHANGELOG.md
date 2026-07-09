@@ -3,6 +3,17 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.0.2] — 2026-07-09
+
+### Added
+- Full dependency audit: the installer now also auto-installs `logrotate`
+  (the deployed rotation policy was inert without it), `fuse3` (backs the
+  documented `restic mount` runbook), `gzip`, `openssl`, and the
+  `ca-certificates` trust store on minimal images.
+- Explicit systemd presence check with a clear error (the one prerequisite
+  that cannot be auto-installed), plus a warning when running in a
+  container/chroot where timers cannot activate.
+
 ## [1.0.1] — 2026-07-09
 
 ### Changed

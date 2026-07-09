@@ -97,8 +97,22 @@ case "$(uname -m)" in
 esac
 echo "  ✓ architecture: $ARCH"
 
-DEPENDENCIES=(curl jq docker sed grep awk bzip2 flock sha256sum tar)
-{ $GDRIVE_ENABLED || $SEAFILE_ENABLED; } && DEPENDENCIES+=(rclone)
+# The agent hard-requires systemd (timers, units) — that cannot be installed.
+if ! command -v systemctl &>/dev/null; then
+    echo "ERROR: systemd (systemctl) not found. GridBackup requires a systemd-based Linux host." >&2
+    exit 1
+fi
+if [ ! -d /run/systemd/system ]; then
+    echo "  ⚠ WARNING: this system does not appear to be booted with systemd" >&2
+    echo "    (container or chroot?). Units will be written but timers cannot activate." >&2
+fi
+
+# rclone is installed unconditionally so any rclone-backed remote (seafile,
+# gdrive) can be enabled later by just editing .env — no re-provisioning.
+# fuse3 backs 'restic mount'; logrotate+gzip back the log policy; openssl
+# backs the documented RESTIC_PASSWORD generation.
+DEPENDENCIES=(curl jq docker sed grep awk bzip2 gzip flock sha256sum tar
+              findmnt hostname rclone logrotate openssl fusermount3)
 
 # Missing dependencies are installed automatically via the host's package
 # manager — the installer is a true one-command bootstrap on a bare host.
@@ -116,7 +130,8 @@ package_for() {
     case "$1" in
         docker)    [ "$PKG_MGR" = "apt" ] && echo "docker.io" || echo "docker" ;;
         sha256sum) echo "coreutils" ;;
-        flock)     echo "util-linux" ;;
+        flock|findmnt) echo "util-linux" ;;
+        fusermount3) echo "fuse3" ;;
         awk)       [ "$PKG_MGR" = "apt" ] && echo "mawk" || echo "gawk" ;;
         *)         echo "$1" ;;
     esac
@@ -149,6 +164,22 @@ install_dependency() {
         exit 1
     fi
 }
+
+# ca-certificates is a package with no command of its own — HTTPS downloads
+# fail without it on minimal images.
+if [ ! -e /etc/ssl/certs/ca-certificates.crt ] && [ ! -e /etc/pki/tls/certs/ca-bundle.crt ]; then
+    install_dependency_pkg_only() {
+        case "$PKG_MGR" in
+            apt) $PKG_UPDATE_DONE || { apt-get update -qq || true; PKG_UPDATE_DONE=true; }
+                 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ca-certificates >/dev/null || true ;;
+            dnf) dnf install -y -q ca-certificates >/dev/null || true ;;
+            yum) yum install -y -q ca-certificates >/dev/null || true ;;
+        esac
+    }
+    echo "  ↓ TLS trust store missing — installing ca-certificates..."
+    install_dependency_pkg_only
+fi
+echo "  ✓ ca-certificates"
 
 for CMD in "${DEPENDENCIES[@]}"; do
     if ! command -v "$CMD" &>/dev/null; then
