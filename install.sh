@@ -34,7 +34,11 @@ LOCK_FILE="/run/gridbackup.lock"
 # 0. Privilege Guard
 # =============================================================================
 if [ "$EUID" -ne 0 ]; then
-    echo "ERROR: This installer must be run as root (use: sudo ./install.sh)" >&2
+    if command -v sudo &>/dev/null; then
+        echo "ERROR: This installer must be run as root (use: sudo ./install.sh)" >&2
+    else
+        echo "ERROR: This installer must be run as root (switch to a root shell: su -)" >&2
+    fi
     exit 1
 fi
 
@@ -96,11 +100,63 @@ echo "  ✓ architecture: $ARCH"
 DEPENDENCIES=(curl jq docker sed grep awk bzip2 flock sha256sum tar)
 { $GDRIVE_ENABLED || $SEAFILE_ENABLED; } && DEPENDENCIES+=(rclone)
 
+# Missing dependencies are installed automatically via the host's package
+# manager — the installer is a true one-command bootstrap on a bare host.
+PKG_UPDATE_DONE=false
+detect_pkg_manager() {
+    if command -v apt-get &>/dev/null; then echo "apt"
+    elif command -v dnf &>/dev/null; then echo "dnf"
+    elif command -v yum &>/dev/null; then echo "yum"
+    fi
+}
+PKG_MGR=$(detect_pkg_manager)
+
+package_for() {
+    # Map a command name to its package name per family
+    case "$1" in
+        docker)    [ "$PKG_MGR" = "apt" ] && echo "docker.io" || echo "docker" ;;
+        sha256sum) echo "coreutils" ;;
+        flock)     echo "util-linux" ;;
+        awk)       [ "$PKG_MGR" = "apt" ] && echo "mawk" || echo "gawk" ;;
+        *)         echo "$1" ;;
+    esac
+}
+
+install_dependency() {
+    local cmd="$1" pkg
+    pkg=$(package_for "$cmd")
+    if [ -z "$PKG_MGR" ]; then
+        echo "ERROR: '$cmd' is missing and no supported package manager was found." >&2
+        echo "       Install it manually, then re-run this script." >&2
+        exit 1
+    fi
+    echo "  ↓ '$cmd' missing — installing package '$pkg'..."
+    # Failures fall through to the command check below for a clear error.
+    case "$PKG_MGR" in
+        apt)
+            if ! $PKG_UPDATE_DONE; then
+                apt-get update -qq || true
+                PKG_UPDATE_DONE=true
+            fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$pkg" >/dev/null || true
+            ;;
+        dnf) dnf install -y -q "$pkg" >/dev/null || true ;;
+        yum) yum install -y -q "$pkg" >/dev/null || true ;;
+    esac
+    if ! command -v "$cmd" &>/dev/null; then
+        echo "ERROR: Automatic installation of '$cmd' (package '$pkg') failed." >&2
+        echo "       Install it manually, then re-run this script." >&2
+        exit 1
+    fi
+}
+
 for CMD in "${DEPENDENCIES[@]}"; do
     if ! command -v "$CMD" &>/dev/null; then
-        echo "ERROR: Missing required system primitive: '$CMD'." >&2
-        echo "       Install it via your package manager before running this script." >&2
-        exit 1
+        install_dependency "$CMD"
+        # A freshly installed docker daemon must be running for the agent
+        if [ "$CMD" = "docker" ]; then
+            systemctl enable --now docker >/dev/null 2>&1 || true
+        fi
     fi
     echo "  ✓ $CMD"
 done
