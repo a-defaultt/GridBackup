@@ -105,6 +105,21 @@ import_env() {
     fi
 }
 
+# Profiles whose destinations are configured in .env (mirrors gridbackup CLI)
+enabled_profiles() {
+    echo "local"
+    [ -n "${REMOTE_S3_REPO:-}" ] && echo "cloud"
+    if [ "${ENABLE_SEAFILE:-}" = "true" ] \
+        || { [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; }; then
+        echo "seafile"
+    fi
+    if [ "${ENABLE_GDRIVE:-}" = "true" ] \
+        || { [ -z "${ENABLE_GDRIVE:-}" ] && [ -n "${GDRIVE_REMOTE:-}" ]; }; then
+        echo "gdrive"
+    fi
+    true
+}
+
 # Restart any containers we stopped, no matter how we exit.
 cleanup() {
     local c
@@ -417,15 +432,25 @@ run_interactive_wizard() {
     log "STEP" "GridBackup Interactive Recovery Wizard"
 
     # --- 1. Profile selection ------------------------------------------------
-    echo "  1) local   (on-disk repository — fastest)"
-    echo "  2) cloud   (S3 remote repository)"
-    local p_choice profile="local"
-    p_choice=$(ask "Select profile [1/2]: " "1")
-    case "$p_choice" in
-        1) profile="local" ;;
-        2) profile="cloud" ;;
-        *) log "ERROR" "Invalid profile selection."; exit 2 ;;
-    esac
+    # Offer every profile whose destination is configured in .env
+    local profiles=()
+    mapfile -t profiles < <(enabled_profiles)
+    local i
+    for i in "${!profiles[@]}"; do
+        case "${profiles[$i]}" in
+            local)   echo "  $((i + 1))) local    (on-disk repository — fastest)" ;;
+            cloud)   echo "  $((i + 1))) cloud    (S3 remote repository)" ;;
+            seafile) echo "  $((i + 1))) seafile  (Seafile remote via rclone)" ;;
+            gdrive)  echo "  $((i + 1))) gdrive   (Google Drive via rclone)" ;;
+        esac
+    done
+    local p_choice profile
+    p_choice=$(ask "Select profile [1-${#profiles[@]}]: " "1")
+    if ! is_number "$p_choice" || [ "$p_choice" -lt 1 ] || [ "$p_choice" -gt "${#profiles[@]}" ]; then
+        log "ERROR" "Invalid profile selection."
+        exit 2
+    fi
+    profile="${profiles[$((p_choice - 1))]}"
 
     # --- 2. Snapshot selection -----------------------------------------------
     log "STEP" "Available snapshots (profile: $profile)"

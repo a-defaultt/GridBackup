@@ -3,6 +3,12 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.0.3] — 2026-07-09
+
+### Fixed
+- Recovery wizard profile menu was hardcoded to local/cloud — it now
+  offers every profile enabled in .env (seafile/gdrive included).
+
 ## [1.0.2] — 2026-07-09
 
 ### Added
