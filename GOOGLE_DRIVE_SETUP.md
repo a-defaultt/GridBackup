@@ -77,7 +77,7 @@ sudo ./install.sh
 Then initialise the repository (first time only) and smoke-test:
 
 ```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name gdrive init
+gridbackup rp --name gdrive init
 systemctl start resticprofile-backup@gdrive.service
 journalctl -u resticprofile-backup@gdrive.service -f
 ```

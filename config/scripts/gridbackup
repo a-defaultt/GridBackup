@@ -12,6 +12,11 @@
 #   gridbackup check [profile]      Verify repository integrity
 #   gridbackup drill              Non-interactive restore verification
 #   gridbackup status             Timers, last runs, snapshot counts
+#   gridbackup rp [args...]       Raw resticprofile passthrough with the
+#                                 environment loaded (advanced use). Direct
+#                                 resticprofile calls break: config variables
+#                                 like ${SEAFILE_REMOTE} expand BEFORE its
+#                                 env-file is read.
 #   gridbackup version            Agent version
 #
 # Profiles: local (always) + cloud / seafile / gdrive when configured in .env.
@@ -26,7 +31,7 @@ RESTORE_SH="${GRIDBACKUP_RESTORE:-/etc/resticprofile/scripts/restore.sh}"
 LOCK_FILE="${GRIDBACKUP_LOCK:-/run/gridbackup.lock}"
 VERSION_FILE="/etc/resticprofile/VERSION"
 
-usage() { sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -170,6 +175,10 @@ case "$CMD" in
     status)
         require_root status; load_env
         cmd_status
+        ;;
+    rp)
+        require_root rp; load_env
+        exec "$RP_BIN" --config "$RP_CONFIG" "$@"
         ;;
     version)
         cat "$VERSION_FILE" 2>/dev/null || echo dev

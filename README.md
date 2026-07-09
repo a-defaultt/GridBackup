@@ -338,7 +338,7 @@ Then set `ENABLE_SEAFILE="true"`, `SEAFILE_REMOTE="seafile"`, and
 `SEAFILE_PATH` in `.env`, re-run `sudo ./install.sh`, and initialise:
 
 ```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name seafile init
+gridbackup rp --name seafile init
 ```
 
 > [!TIP]
@@ -563,14 +563,14 @@ journalctl -u "resticprofile-backup@*.service" --since yesterday
 ### List snapshots
 
 ```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name local snapshots
+gridbackup rp --name local snapshots
 ```
 
 ### Browse a snapshot
 
 ```bash
 mkdir -p /mnt/restic-recovery
-resticprofile --config /etc/resticprofile/profiles.yaml --name local mount /mnt/restic-recovery
+gridbackup rp --name local mount /mnt/restic-recovery
 ls -la /mnt/restic-recovery/snapshots/latest/
 umount /mnt/restic-recovery
 ```
@@ -585,7 +585,7 @@ sudo agent-restore
 sudo agent-restore --file /path/to/container__mydb.pg.sql
 
 # Scripted filesystem restore
-resticprofile --config /etc/resticprofile/profiles.yaml --name local \
+gridbackup rp --name local \
               restore latest --target /var/tmp/restore_stage
 ```
 
@@ -594,8 +594,8 @@ resticprofile --config /etc/resticprofile/profiles.yaml --name local \
 Scheduled automatically (weekly local, monthly cloud). Manual runs:
 
 ```bash
-resticprofile --config /etc/resticprofile/profiles.yaml --name local check
-resticprofile --config /etc/resticprofile/profiles.yaml --name local check --read-data-subset=10%
+gridbackup rp --name local check
+gridbackup rp --name local check --read-data-subset=10%
 ```
 
 ### Run a restore drill

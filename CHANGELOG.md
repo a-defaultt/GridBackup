@@ -3,6 +3,14 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.0.4] — 2026-07-10
+
+### Added
+- `gridbackup rp <args...>`: raw resticprofile passthrough with the
+  environment loaded. Direct resticprofile invocations silently break
+  because config variables like `${SEAFILE_REMOTE}` expand before its
+  env-file is read; all documented commands now go through the CLI.
+
 ## [1.0.3] — 2026-07-09
 
 ### Fixed
