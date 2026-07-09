@@ -230,9 +230,9 @@ say "Test 3: restore + database reinsertion"
 RESTORE="$WORK/restore"
 $RP --name local restore latest --target "$RESTORE" >/dev/null 2>&1
 
-PG_DUMP=$(find "$RESTORE" -name 'itest-pg__appdb.pg.sql' | head -1)
-MARIA_DUMP=$(find "$RESTORE" -name 'itest-maria__shopdb.mysql.sql' | head -1)
-FLAT=$(find "$RESTORE" -name 'app.conf' | head -1)
+PG_DUMP=$(find "$RESTORE" -name 'itest-pg__appdb.pg.sql' -print -quit)
+MARIA_DUMP=$(find "$RESTORE" -name 'itest-maria__shopdb.mysql.sql' -print -quit)
+FLAT=$(find "$RESTORE" -name 'app.conf' -print -quit)
 assert "restored postgres dump present" [ -s "$PG_DUMP" ]
 assert "restored mariadb dump present" [ -s "$MARIA_DUMP" ]
 assert "restored flat file matches original" \

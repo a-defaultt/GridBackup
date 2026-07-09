@@ -596,8 +596,10 @@ run_drill() {
     fi
     log "OK" "Drill: latest snapshot restored to scratch."
 
+    # -print -quit instead of `| head -1`: under pipefail, head closing the
+    # pipe SIGPIPEs find (exit 141) and aborts the whole drill.
     local restored_files
-    restored_files=$(find "$scratch" -type f | head -1)
+    restored_files=$(find "$scratch" -type f -print -quit)
     if [ -z "$restored_files" ]; then
         log "ERROR" "Drill: restored tree is EMPTY."
         drill_ping "/fail"
@@ -607,7 +609,7 @@ run_drill() {
 
     # Import the first PostgreSQL dump (if any) into a throwaway container
     local dump
-    dump=$(find "$scratch" -type f -name '*__*.pg.sql' ! -name '*__globals.pg.sql' | head -1 || true)
+    dump=$(find "$scratch" -type f -name '*__*.pg.sql' ! -name '*__globals.pg.sql' -print -quit)
     if [ -n "$dump" ]; then
         log "INFO" "Drill: verifying dump import [$(basename "$dump")]..."
         local cname="gridbackup-drill-$$"
