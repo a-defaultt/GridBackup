@@ -3,6 +3,14 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.0.1] — 2026-07-09
+
+### Changed
+- `install.sh` installs rclone unconditionally (plus `findmnt`/`hostname`
+  used by the hook scripts), so enabling the seafile or gdrive remote
+  later is a pure `.env` edit — no re-provisioning. All dependencies are
+  auto-installed via apt/dnf/yum on bare hosts.
+
 ## [1.0.0] — 2026-07-08
 
 First audited, enterprise-hardened release.
