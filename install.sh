@@ -112,7 +112,7 @@ fi
 # fuse3 backs 'restic mount'; logrotate+gzip back the log policy; openssl
 # backs the documented RESTIC_PASSWORD generation.
 DEPENDENCIES=(curl jq docker sed grep awk bzip2 gzip flock sha256sum tar
-              findmnt hostname rclone logrotate openssl fusermount3)
+              findmnt hostname rclone logrotate openssl fusermount3 rsync)
 
 # Missing dependencies are installed automatically via the host's package
 # manager — the installer is a true one-command bootstrap on a bare host.
@@ -191,6 +191,23 @@ for CMD in "${DEPENDENCIES[@]}"; do
     fi
     echo "  ✓ $CMD"
 done
+
+# Docker Compose is needed by the disaster-recovery runbook (docker-ce ships
+# the plugin; distro docker.io does not). Best effort: v2 package, then v1.
+if ! docker compose version >/dev/null 2>&1 && ! command -v docker-compose >/dev/null 2>&1; then
+    echo "  ↓ docker compose missing — installing..."
+    case "$PKG_MGR" in
+        apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose-v2 >/dev/null 2>&1 \
+             || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq docker-compose >/dev/null 2>&1 || true ;;
+        dnf) dnf install -y -q docker-compose-plugin >/dev/null 2>&1 || dnf install -y -q docker-compose >/dev/null 2>&1 || true ;;
+        yum) yum install -y -q docker-compose-plugin >/dev/null 2>&1 || yum install -y -q docker-compose >/dev/null 2>&1 || true ;;
+    esac
+fi
+if docker compose version >/dev/null 2>&1 || command -v docker-compose >/dev/null 2>&1; then
+    echo "  ✓ docker compose"
+else
+    echo "  ⚠ docker compose unavailable — needed only for stack recovery (see README)" >&2
+fi
 
 # =============================================================================
 # 2. Binary Acquisition — restic + resticprofile (checksum-verified)

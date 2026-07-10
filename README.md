@@ -161,7 +161,7 @@ Combine with S3 Object Lock (compliance mode) for defence in depth.
 
 ```
 curl  jq  docker  sed  grep  awk  bzip2  gzip  flock  sha256sum  tar
-findmnt  hostname  rclone  logrotate  openssl  fuse3  ca-certificates
+findmnt  hostname  rclone  logrotate  openssl  fuse3  rsync  ca-certificates
 ```
 
 The installer detects apt/dnf/yum and installs anything missing — a bare

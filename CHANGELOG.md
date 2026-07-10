@@ -3,6 +3,13 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.0.5] — 2026-07-10
+
+### Added
+- Installer also provisions `rsync` and Docker Compose (v2 package with v1
+  fallback) — both are used by the disaster-recovery runbook. Findings
+  from a live bare-metal recovery drill.
+
 ## [1.0.4] — 2026-07-10
 
 ### Added
