@@ -2,6 +2,12 @@
 
 > **Enterprise-grade, host-native backup appliance powered by [Restic](https://restic.net) + [resticprofile](https://github.com/creativeprojects/resticprofile). Automated, secure, and production-ready from a single install command.**
 
+> [!TIP]
+> **New here? Start with [HOWTO.md](HOWTO.md)** — the operator's guide to
+> setup, backup, restore, and full disaster recovery, written from a real
+> production deployment and a rehearsed bare-metal drill. This README is the
+> reference manual.
+
 ---
 
 ## Table of Contents
