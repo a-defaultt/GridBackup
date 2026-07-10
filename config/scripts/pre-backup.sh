@@ -39,6 +39,10 @@ fi
 
 echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting pre-backup procedures..."
 
+# notify <info|warn|critical> <title> <body> — Slack / email / ntfy dispatch
+NOTIFY="$(dirname "${BASH_SOURCE[0]}")/notify.sh"
+notify() { bash "$NOTIFY" "$1" "$2" "$3" || true; }
+
 # -----------------------------------------------------------------------------
 # 1. Host Infrastructure Safety Verification
 # -----------------------------------------------------------------------------
@@ -263,14 +267,10 @@ for CONTAINER in $ALL_CONTAINERS; do
         echo "WARNING: Untagged database engine discovered in container [$CONTAINER]. \
 Backup state is unknown!" >&2
 
-        curl -s \
-             -H "Title: UNPROTECTED DATABASE FOUND" \
-             -H "Priority: high" \
-             -H "Tags: warning,database" \
-             -d "Container [$CONTAINER] (image: ${IMAGE_NAME}) matches a database \
+        notify warn "UNPROTECTED DATABASE FOUND" \
+            "Container [$CONTAINER] (image: ${IMAGE_NAME}) matches a database \
 image signature but lacks the required 'backup.db' label. Please label it with \
-'backup.db=postgres|mysql|mariadb' or 'backup.db=skip' to silence this alert." \
-             "${NOTIFY_WEBHOOK_URL}" || true
+'backup.db=postgres|mysql|mariadb' or 'backup.db=skip' to silence this alert."
 
         MUTED_WARNINGS=$((MUTED_WARNINGS + 1))
     fi
@@ -295,14 +295,10 @@ for SRC in "${BACKUP_SOURCES[@]}"; do
     if [ -n "$NESTED" ]; then
         echo "WARNING: Nested mount(s) under [$SRC] will be SKIPPED by \
 one-file-system: $(echo "$NESTED" | tr '\n' ' ')" >&2
-        curl -s \
-             -H "Title: BACKUP SOURCE HAS NESTED MOUNTS" \
-             -H "Priority: high" \
-             -H "Tags: warning,floppy_disk" \
-             -d "These filesystems are mounted below backup source [$SRC] and \
+        notify warn "BACKUP SOURCE HAS NESTED MOUNTS" \
+            "These filesystems are mounted below backup source [$SRC] and \
 are EXCLUDED by the one-file-system safety setting: ${NESTED}
-Add them as explicit sources in profiles.yaml if they must be backed up." \
-             "${NOTIFY_WEBHOOK_URL}" || true
+Add them as explicit sources in profiles.yaml if they must be backed up."
     fi
 done
 

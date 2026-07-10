@@ -3,6 +3,17 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.1.0] — 2026-07-10
+
+### Added
+- Multi-channel alerting via `scripts/notify.sh`: **Slack** incoming
+  webhook (all events, colour-coded by severity), **email over SMTP for
+  critical alerts only** (backup failures, failed restore drills), and
+  ntfy as an optional mobile channel. All hook warnings and the drill
+  now route through the same dispatcher; channel failures remain
+  non-fatal. Integration suite asserts Slack delivery on success and
+  failure paths (21 assertions).
+
 ## [1.0.5] — 2026-07-10
 
 ### Added

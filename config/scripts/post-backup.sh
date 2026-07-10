@@ -34,16 +34,11 @@ fi
 PROFILE="${PROFILE_NAME:-unknown}"
 TIMESTAMP="[$(date +'%Y-%m-%d %H:%M:%S')]"
 AGENT_VERSION=$(cat /etc/resticprofile/VERSION 2>/dev/null || echo "dev")
+NOTIFY="$(dirname "${BASH_SOURCE[0]}")/notify.sh"
 
-# notify <title> <priority> <tags> <body>
+# notify <info|warn|critical> <title> <body> — Slack / email / ntfy dispatch
 notify() {
-    [ -n "${NOTIFY_WEBHOOK_URL:-}" ] || return 0
-    curl -s \
-         -H "Title: $1" \
-         -H "Priority: $2" \
-         -H "Tags: $3" \
-         -d "$4" \
-         "${NOTIFY_WEBHOOK_URL}" >/dev/null || true
+    bash "$NOTIFY" "$1" "$2" "$3" || true
 }
 
 # Per-profile healthcheck URLs (HEALTHCHECKS_IO_URL_LOCAL / _CLOUD / _GDRIVE)
@@ -93,9 +88,7 @@ case "$EVENT" in
             snapshots --latest 1 --json 2>/dev/null \
             | jq -r '.[0].short_id // "unknown"' 2>/dev/null || echo "unknown")
 
-        notify "Backup Successful - ${CLIENT_NAME:-GridBackup}" \
-               "default" \
-               "white_check_mark,automated" \
+        notify info "Backup Successful - ${CLIENT_NAME:-GridBackup}" \
                "Host [${HOST_IDENTIFIER:-$(hostname)}] completed a scheduled backup.
 Status: SUCCESS
 Profile: ${PROFILE}
@@ -110,9 +103,7 @@ Completed At: $(date +'%Y-%m-%d %H:%M %Z')"
         ping_healthchecks "/fail"
         write_metrics 0
 
-        notify "BACKUP FAILED - ${CLIENT_NAME:-GridBackup}" \
-               "5" \
-               "x,skull,fire" \
+        notify critical "BACKUP FAILED - ${CLIENT_NAME:-GridBackup}" \
                "Host [${HOST_IDENTIFIER:-$(hostname)}] backup pipeline reported a failure.
 Status: FAILED
 Profile: ${PROFILE}

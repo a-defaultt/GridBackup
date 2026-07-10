@@ -45,7 +45,7 @@ GridBackup provides a complete, automated backup solution for production Linux h
 | Automated scheduling | Native systemd timers, serialised host-wide via flock — no overlapping runs |
 | Scheduled integrity checks | Weekly data verification (local), monthly structural check (cloud) |
 | Resource-bounded | Runs inside systemd cgroup limits (CPU 40%, RAM 2 GB) to protect production workloads |
-| Push notifications | Real-time success/failure alerts via ntfy.sh with accurate failure detection |
+| Multi-channel alerting | Slack (all events, colour-coded), email (critical only), ntfy.sh (optional) — accurate failure detection |
 | Uptime monitoring | Healthchecks.io heartbeats — one check per profile |
 | Prometheus metrics | node_exporter textfile metrics per profile (opt-in) |
 | Checksum-verified installs | Binaries verified against published SHA256 manifests |
@@ -520,14 +520,22 @@ HEALTHCHECKS_IO_URL_LOCAL / _CLOUD / _GDRIVE / _DRILL
 The shared `HEALTHCHECKS_IO_URL` is used as fallback for any profile without
 its own check. The agent pings the check on success and `<url>/fail` on failure.
 
-### ntfy.sh
+### Alert channels (Slack / email / ntfy)
 
-| Event | Priority | Tags |
-|---|---|---|
-| Backup success (with snapshot ID + agent version) | `default` | `white_check_mark`, `automated` |
-| Unlabelled database found | `high` | `warning`, `database` |
-| Nested mounts under a backup source | `high` | `warning`, `floppy_disk` |
-| Backup failure (with real exit code + error) | `max (5)` | `x`, `skull`, `fire` |
+All alerts flow through `scripts/notify.sh` with a severity level and fan out
+to every configured channel:
+
+| Event | Level | Slack | Email | ntfy |
+|---|---|---|---|---|
+| Backup success (snapshot ID + agent version) | info | ✅ green | — | `default` |
+| Unlabelled database / nested mounts | warn | ⚠ yellow | — | `high` |
+| Backup failure (real exit code + error) | critical | 🔥 red | ✉ | `max (5)` |
+| Restore drill failure | critical | 🔥 red | ✉ | `max (5)` |
+
+Configure `SLACK_WEBHOOK_URL` (incoming webhook), `SMTP_URL`/`EMAIL_TO` (+
+credentials) for critical email, and/or `NOTIFY_WEBHOOK_URL` for ntfy — see
+[HOWTO §5](HOWTO.md#5-monitoring--know-when-it-breaks). Channel failures are
+always non-fatal to the backup itself.
 
 ### Prometheus (optional)
 

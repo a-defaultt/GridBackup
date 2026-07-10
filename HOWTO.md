@@ -274,18 +274,50 @@ it as an explicit source in `config/profiles.yaml` if it must be protected.
 
 ## 5. Monitoring — Know When It Breaks
 
-A backup system nobody watches fails silently. Two channels, both cheap:
+A backup system nobody watches fails silently. Alerts flow through three
+severity levels — **info** (✅ successful backups), **warn** (⚠ unlabelled
+databases, nested mounts), **critical** (🔥 backup failures, failed restore
+drills) — and fan out to every channel you configure:
 
-### Push notifications (ntfy — no account needed)
+| Channel | Receives | Configure |
+|---|---|---|
+| **Slack** | everything, colour-coded | `SLACK_WEBHOOK_URL` |
+| **Email** | **critical only** | `SMTP_URL`, `EMAIL_TO`, … |
+| ntfy (optional) | everything, priority-mapped | `NOTIFY_WEBHOOK_URL` |
+
+### Slack
+
+1. In your Slack workspace: **Apps → Incoming Webhooks → Add to a channel**
+   (e.g. `#infra-alerts`) — you get a `https://hooks.slack.com/services/…` URL
+2. In `.env`: `SLACK_WEBHOOK_URL="https://hooks.slack.com/services/…"`
+
+Successes post green, warnings yellow, criticals red.
+
+### Email (critical alerts only)
+
+Backup failures and failed restore drills also go to email — the escalation
+channel that doesn't depend on anyone watching Slack:
+
+```bash
+SMTP_URL="smtps://smtp.gmail.com:465"     # or your relay: smtp://mail.corp:587
+SMTP_USERNAME="alerts@example.com"
+SMTP_PASSWORD="app-password-here"         # Gmail/Google Workspace: use an App Password
+EMAIL_FROM="gridbackup@example.com"
+EMAIL_TO="ops@example.com, admin@example.com"
+```
+
+Test the pipeline end-to-end without waiting for a real failure:
+
+```bash
+sudo bash /etc/resticprofile/scripts/notify.sh critical "Test alert" "If you can read this, critical alerting works."
+```
+
+### ntfy (optional mobile push — no account needed)
 
 1. Generate a private topic: `echo "gridbackup-$(openssl rand -hex 12)"`
    (the randomness IS the security — treat the topic like a password)
-2. Put `NOTIFY_WEBHOOK_URL="https://ntfy.sh/<topic>"` in `.env`
-3. Install the ntfy app (Android/iOS/desktop) and subscribe to the topic
-
-You'll receive: ✅ nightly success (snapshot ID, version), 🔥 priority-max
-failures (with the actual error), ⚠ unlabelled-database and nested-mount
-warnings.
+2. `NOTIFY_WEBHOOK_URL="https://ntfy.sh/<topic>"` in `.env`
+3. Subscribe to the topic in the ntfy app (Android/iOS/desktop)
 
 ### Dead-man's switch (Healthchecks.io — free account)
 

@@ -153,6 +153,7 @@ MIN_FREE_DISK_PERCENT="5"
 MIN_FREE_DISK_GB="1"
 HEALTHCHECKS_IO_URL="http://127.0.0.1:${WEBHOOK_PORT}/hc"
 NOTIFY_WEBHOOK_URL="http://127.0.0.1:${WEBHOOK_PORT}/ntfy"
+SLACK_WEBHOOK_URL="http://127.0.0.1:${WEBHOOK_PORT}/slack"
 AWS_ACCESS_KEY_ID="itestkey"
 AWS_SECRET_ACCESS_KEY="itestsecret123"
 EOF
@@ -206,7 +207,8 @@ assert "exactly one snapshot created" [ "$SNAP_COUNT" = "1" ]
 assert "staging wiped by run-finally hook" \
     bash -c '[ -z "$(ls -A "$1" 2>/dev/null)" ]' _ "$STAGE"
 assert "healthcheck success ping received" grep -q "GET /hc\$" "$WEBHOOK_LOG"
-assert "success notification received" grep -q "POST /ntfy" "$WEBHOOK_LOG"
+assert "success notification received (ntfy)" grep -q "POST /ntfy" "$WEBHOOK_LOG"
+assert "success notification received (slack)" grep -q "POST /slack" "$WEBHOOK_LOG"
 assert "no failure ping so far" bash -c '! grep -q "/hc/fail" "$1"' _ "$WEBHOOK_LOG"
 
 # -----------------------------------------------------------------------------
@@ -263,7 +265,8 @@ else
     ok "backup with failing pre-flight exits non-zero"
 fi
 assert "failure ping (/hc/fail) received" grep -q "GET /hc/fail\$" "$WEBHOOK_LOG"
-assert "failure notification received" grep -q "POST /ntfy" "$WEBHOOK_LOG"
+assert "failure notification received (ntfy)" grep -q "POST /ntfy" "$WEBHOOK_LOG"
+assert "failure notification received (slack)" grep -q "POST /slack" "$WEBHOOK_LOG"
 assert "no success ping on failure" bash -c '! grep -qE "GET /hc$" "$1"' _ "$WEBHOOK_LOG"
 
 # -----------------------------------------------------------------------------

@@ -607,15 +607,25 @@ run_drill() {
     log "STEP" "GridBackup Restore Drill (non-interactive)"
     local scratch rc=0
     scratch=$(mktemp -d /var/tmp/gridbackup_drill.XXXXXX)
+    local notify_sh
+    notify_sh="$(dirname "${BASH_SOURCE[0]}")/notify.sh"
 
     drill_ping() { # $1 = "" | "/fail"
         [ -n "${HEALTHCHECKS_IO_URL_DRILL:-}" ] || return 0
         curl -fsS --retry 3 --max-time 30 "${HEALTHCHECKS_IO_URL_DRILL}$1" >/dev/null || true
     }
+    drill_alert() { # $1 = reason
+        bash "$notify_sh" critical "RESTORE DRILL FAILED - ${CLIENT_NAME:-GridBackup}" \
+            "Host [${HOST_IDENTIFIER:-$(hostname)}]: the scheduled restore drill failed.
+Reason: $1
+A failing drill means backups may NOT be restorable — investigate now:
+journalctl -u gridbackup-drill" || true
+    }
 
     if ! $RP_BIN --config "$RP_CONFIG" --name local restore latest --target "$scratch"; then
         log "ERROR" "Drill: restore of latest local snapshot FAILED."
         drill_ping "/fail"
+        drill_alert "restic restore of the latest local snapshot failed"
         rm -rf "$scratch"
         exit 3
     fi
@@ -628,6 +638,7 @@ run_drill() {
     if [ -z "$restored_files" ]; then
         log "ERROR" "Drill: restored tree is EMPTY."
         drill_ping "/fail"
+        drill_alert "the restored snapshot contained no files"
         rm -rf "$scratch"
         exit 3
     fi
@@ -659,6 +670,7 @@ run_drill() {
     rm -rf "$scratch"
     if [ "$rc" -ne 0 ]; then
         drill_ping "/fail"
+        drill_alert "a restored database dump failed to import into a test container"
         exit "$rc"
     fi
     drill_ping ""
