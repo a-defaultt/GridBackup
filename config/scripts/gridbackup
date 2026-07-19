@@ -8,9 +8,10 @@
 #   gridbackup backup [profile]   Back up now (default: every enabled profile)
 #   gridbackup restore [...]      Interactive recovery wizard
 #                                 (accepts --file <dump.sql> and --drill)
-#   gridbackup snapshots [profile]  List snapshots (default: all enabled)
-#   gridbackup check [profile]      Verify repository integrity
+#   gridbackup snapshots [profile]  List snapshots (default: all, incl. audit)
+#   gridbackup check [profile]      Verify repository integrity (all, incl. audit)
 #   gridbackup drill              Non-interactive restore verification
+#   gridbackup discover           Read-only host inventory / pre-flight report
 #   gridbackup status             Timers, last runs, snapshot counts
 #   gridbackup rp [args...]       Raw resticprofile passthrough with the
 #                                 environment loaded (advanced use). Direct
@@ -19,7 +20,11 @@
 #                                 env-file is read.
 #   gridbackup version            Agent version
 #
-# Profiles: local (always) + cloud / seafile / gdrive when configured in .env.
+# Profiles: local (always) + cloud / seafile / gdrive when configured in .env,
+# plus the independently-scheduled audit-local / audit-seafile secondary
+# dataset (ENABLE_AUDIT_BACKUP). `gridbackup backup` with no args only backs
+# up the former set — audit profiles run on their own timer and are only
+# included when named explicitly (or seen via snapshots/check/status).
 # All backup/check runs share the host-wide lock with the scheduled timers.
 # =============================================================================
 set -euo pipefail
@@ -28,10 +33,11 @@ RP_BIN="${GRIDBACKUP_RP:-$(command -v resticprofile || echo /usr/local/bin/resti
 RP_CONFIG="${GRIDBACKUP_CONFIG:-/etc/resticprofile/profiles.yaml}"
 ENV_FILE="${GRIDBACKUP_ENV:-/etc/resticprofile/.env}"
 RESTORE_SH="${GRIDBACKUP_RESTORE:-/etc/resticprofile/scripts/restore.sh}"
+DISCOVER_SH="${GRIDBACKUP_DISCOVER:-/etc/resticprofile/scripts/discover.sh}"
 LOCK_FILE="${GRIDBACKUP_LOCK:-/run/gridbackup.lock}"
 VERSION_FILE="/etc/resticprofile/VERSION"
 
-usage() { sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -66,9 +72,26 @@ enabled_profiles() {
     true
 }
 
+# Secondary "audit" dataset profiles (independent schedule/retention — see
+# profiles.yaml's base-audit). Kept separate from enabled_profiles() so a
+# plain `gridbackup backup` never silently pulls in a large, independently
+# scheduled dataset; explicit `gridbackup backup audit-local` still works.
+audit_profiles() {
+    if [ "${ENABLE_AUDIT_BACKUP:-}" = "true" ]; then
+        echo "audit-local"
+        if [ "${ENABLE_SEAFILE:-}" = "true" ] \
+            || { [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; }; then
+            echo "audit-seafile"
+        fi
+    fi
+    true
+}
+
+all_profiles() { enabled_profiles; audit_profiles; }
+
 valid_profile() {
-    enabled_profiles | grep -qx "$1" \
-        || die "profile '$1' is not enabled (enabled: $(enabled_profiles | tr '\n' ' '))"
+    all_profiles | grep -qx "$1" \
+        || die "profile '$1' is not enabled (enabled: $(all_profiles | tr '\n' ' '))"
 }
 
 rp() { "$RP_BIN" --config "$RP_CONFIG" "$@"; }
@@ -107,7 +130,7 @@ cmd_backup() {
 cmd_snapshots() {
     local profiles="${1:-}" p
     [ -n "$profiles" ] && valid_profile "$profiles"
-    for p in ${profiles:-$(enabled_profiles)}; do
+    for p in ${profiles:-$(all_profiles)}; do
         echo ""
         echo "=== Snapshots: [$p] ==="
         rp --name "$p" snapshots || echo "(repository not initialised or unreachable)"
@@ -117,7 +140,7 @@ cmd_snapshots() {
 cmd_check() {
     local profiles="${1:-}" rc=0 p
     [ -n "$profiles" ] && valid_profile "$profiles"
-    for p in ${profiles:-$(enabled_profiles)}; do
+    for p in ${profiles:-$(all_profiles)}; do
         echo ""
         echo "=== Integrity check: [$p] ==="
         locked_rp --name "$p" check || rc=1
@@ -129,7 +152,7 @@ cmd_status() {
     echo "GridBackup $(cat "$VERSION_FILE" 2>/dev/null || echo dev)"
     echo ""
     echo "--- Enabled profiles:"
-    enabled_profiles | sed 's/^/  - /'
+    all_profiles | sed 's/^/  - /'
     echo ""
     echo "--- Timers:"
     systemctl list-timers --all 2>/dev/null \
@@ -137,7 +160,7 @@ cmd_status() {
     echo ""
     echo "--- Snapshot counts:"
     local p count
-    for p in $(enabled_profiles); do
+    for p in $(all_profiles); do
         count=$(rp --quiet --name "$p" snapshots --json 2>/dev/null | jq 'length' 2>/dev/null || echo "?")
         echo "  $p: $count"
     done
@@ -163,6 +186,10 @@ case "$CMD" in
     drill)
         require_root drill; load_env
         exec "$RESTORE_SH" --drill
+        ;;
+    discover)
+        require_root discover; load_env
+        exec "$DISCOVER_SH"
         ;;
     snapshots)
         require_root snapshots; load_env

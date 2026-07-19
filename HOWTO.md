@@ -88,7 +88,23 @@ git clone https://github.com/a-defaultt/GridBackup.git && cd GridBackup
 # no git? use: curl -L https://github.com/a-defaultt/GridBackup/archive/refs/heads/main.tar.gz | tar xz
 ```
 
-### 2.3 Create your configuration
+### 2.3 Discover your host (recommended)
+
+Before writing `.env`, find out what's actually running on this server —
+databases (Docker-labelled and native), disk/mount layout, existing cron
+jobs or other backup tools, and directories not covered by the default
+source list:
+
+```bash
+sudo bash config/scripts/discover.sh
+```
+
+Entirely read-only; nothing is modified. Its findings — an unlabelled
+database container, a native MySQL install, a large `/home` directory —
+directly inform how you fill in `.env` and whether you need to customize
+`config/profiles.yaml`'s source lists below.
+
+### 2.4 Create your configuration
 
 ```bash
 cp .env.template .env
@@ -110,7 +126,7 @@ Leave `MAX_DB_DUMP_DURATION_MINUTES`, `MIN_FREE_DISK_PERCENT`,
 `MIN_FREE_DISK_GB`, `TEMPORARY_DUMP_DIR` at their defaults unless you have a
 reason not to.
 
-### 2.4 Label your database containers
+### 2.5 Label your database containers
 
 GridBackup only dumps databases that are **explicitly labelled** — an
 unlabelled database triggers alerts until you decide:
@@ -131,7 +147,7 @@ services:
 Supported: `postgres`, `mysql`, `mariadb`, `skip`. Database credentials are
 read from inside each container — nothing goes in `.env`.
 
-### 2.5 Install
+### 2.6 Install
 
 ```bash
 sudo ./install.sh
@@ -142,7 +158,7 @@ after changing `config/`). It installs dependencies, verifies binaries against
 published SHA256 checksums, deploys config to `/etc/resticprofile/`, and arms
 the timers for exactly the destinations you enabled.
 
-### 2.6 First backup + verification
+### 2.7 First backup + verification
 
 ```bash
 sudo gridbackup backup      # repositories are created automatically
@@ -224,6 +240,24 @@ AWS_SECRET_ACCESS_KEY="<host secret>"
 
 Retention/prune for this repo runs from a trusted admin machine (runbook in
 the README) — a prune "Access Denied" on the server is the design working.
+
+### 3.4 Audit backup (secondary dataset, e.g. Wazuh/SIEM)
+
+A **second, independent backup task** — its own schedule (03:00/05:30) and
+its own retention (90 daily / 24 monthly), separate from the main system
+backup above. Use this for bulky compliance/security data whose retention
+policy shouldn't be tied to your operational backup's short window — shipped
+pre-configured for a Wazuh SIEM manager's alert history and search index.
+
+```bash
+ENABLE_AUDIT_BACKUP="true"
+```
+
+Customize what gets backed up and for how long by editing
+`config/profiles.yaml`'s `base-audit`/`audit-local`/`audit-seafile` profiles
+directly — both the `source:` list and the `keep-daily`/`keep-monthly`
+integers (retention here is **not** `.env`-configurable: resticprofile
+doesn't expand `${VAR}` inside numeric fields).
 
 **After any of these: `sudo ./install.sh` to activate the timers, then
 `sudo gridbackup backup` to create and fill the repository.**

@@ -15,7 +15,7 @@ jobs:
       - name: bash syntax check
         run: |
           set -e
-          for f in install.sh uninstall.sh config/scripts/*.sh test/*.sh; do
+          for f in install.sh uninstall.sh config/scripts/*.sh config/scripts/gridbackup test/*.sh; do
             bash -n "$f"
             echo "syntax OK: $f"
           done
@@ -23,7 +23,7 @@ jobs:
       - name: shellcheck
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
-          shellcheck -S warning install.sh uninstall.sh config/scripts/*.sh test/*.sh
+          shellcheck -S warning install.sh uninstall.sh config/scripts/*.sh config/scripts/gridbackup test/*.sh
 
   config-validate:
     name: Validate resticprofile config
@@ -34,7 +34,7 @@ jobs:
       - name: Render every profile through resticprofile
         run: |
           set -e
-          for profile in local cloud seafile gdrive; do
+          for profile in local cloud seafile gdrive audit-local audit-seafile; do
             docker run --rm -v "$PWD/config:/cfg:ro" \
               -e TEMPORARY_DUMP_DIR=/var/tmp/backup_stage \
               -e LOCAL_REPO_PATH=/mnt/backups/repo \
@@ -67,3 +67,12 @@ jobs:
 
       - name: Run end-to-end pipeline test
         run: bash test/integration.sh
+
+  discover-test:
+    name: Discover report test (container bucketing)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run discover.sh report bucketing test
+        run: bash test/discover.sh

@@ -119,3 +119,67 @@ profiles:
       keep-weekly: 4
       keep-monthly: 2
       prune: true
+
+  # ---------------------------------------------------------------------------
+  # base-audit — Secondary Dataset Task (opt-in, ENABLE_AUDIT_BACKUP)
+  # A second, independent backup task for bulky data that needs its OWN
+  # schedule and retention, separate from the main system backup — e.g. a
+  # SIEM's alert history/search index, where compliance retention (long) is
+  # unrelated to the system profile's operational retention (short).
+  #
+  # No DB-dump hooks here (this dataset isn't Docker-container databases);
+  # only success/failure notifications, so alerts clearly say which task ran.
+  #
+  # CUSTOMIZE THE SOURCE LIST BELOW for your environment. Shipped pre-set for
+  # a Wazuh SIEM manager as the common case: /var/ossec/etc (small, hard to
+  # recreate: agent keys, custom rules, TLS certs) already rides with the
+  # main system backup via base's /etc source — do NOT duplicate it here.
+  # This profile is for the BULK data: alert history, queue/FIM state, and
+  # the indexer's search index.
+  # ---------------------------------------------------------------------------
+  base-audit:
+    env-file: "/etc/resticprofile/.env"
+
+    backup:
+      run-after: "bash /etc/resticprofile/scripts/post-backup.sh success"
+      run-after-fail: "bash /etc/resticprofile/scripts/post-backup.sh failure"
+
+      source:
+        - "/var/ossec/logs"          # Wazuh alert history (includes alerts.json)
+        - "/var/ossec/queue"         # FIM baselines, rootcheck, analysis state
+        - "/var/lib/wazuh-indexer"   # Search index backing the alert history
+      exclude-caches: true
+      one-file-system: true
+      tag:
+        - "audit-backup"
+
+  # audit-local — on-disk copy, retention independent of the system profile
+  #
+  # NOTE: retention counts below are hardcoded, not env-var driven — resticprofile
+  # does not expand ${VAR} references inside numeric fields (verified: it silently
+  # leaves the literal "${VAR}" string in place). Edit the integers directly here
+  # to change retention, the same way you'd edit the `source:` list above.
+  audit-local:
+    inherit: "base-audit"
+    repository: "local:${LOCAL_REPO_PATH}"
+
+    retention:
+      before-backup: false
+      after-backup: true
+      keep-daily: 90      # ~3 months of daily snapshots
+      keep-monthly: 24    # 2 years of monthly snapshots
+      prune: true
+
+  # audit-seafile — off-site copy (opt-in: requires ENABLE_AUDIT_BACKUP AND
+  # seafile enabled). Distinct path from the main seafile profile so listings
+  # aren't mixed and each dataset's size is easy to see independently.
+  audit-seafile:
+    inherit: "base-audit"
+    repository: "rclone:${SEAFILE_REMOTE}:${SEAFILE_PATH}-audit"
+
+    retention:
+      before-backup: false
+      after-backup: true
+      keep-daily: 90      # ~3 months of daily snapshots
+      keep-monthly: 24    # 2 years of monthly snapshots
+      prune: true

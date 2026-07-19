@@ -202,7 +202,9 @@ GridBackup/
     └── scripts/
         ├── pre-backup.sh            # Pre-flight checks, per-DB dumps, validation
         ├── post-backup.sh           # Telemetry: healthchecks, ntfy, metrics, cleanup
-        └── restore.sh               # Recovery Engine (wizard / --file / --drill)
+        ├── restore.sh               # Recovery Engine (wizard / --file / --drill)
+        ├── discover.sh              # Read-only host inventory / pre-flight report
+        └── lib-common.sh            # Shared constants (pre-backup.sh + discover.sh)
 ```
 
 After installation, the agent's runtime configuration lives at:
@@ -234,14 +236,25 @@ git clone https://github.com/a-defaultt/GridBackup.git
 cd GridBackup
 ```
 
-### Step 2 — Create your `.env` file
+### Step 2 — Discover your host (optional, recommended)
+
+```bash
+sudo bash config/scripts/discover.sh
+```
+
+Runs entirely read-only, before anything is configured: reports databases
+(Docker-labelled and native), disk/mount layout, existing cron/backup tools,
+and — most usefully — directories that look significant but aren't covered
+by the default source list. Use its findings to inform Step 3.
+
+### Step 3 — Create your `.env` file
 
 ```bash
 cp .env.template .env
 nano .env        # populate every REPLACE_WITH_* value
 ```
 
-### Step 3 — Run the installer
+### Step 4 — Run the installer
 
 ```bash
 sudo ./install.sh
@@ -254,7 +267,7 @@ The installer will:
 - Generate systemd backup + integrity-check units and enable the timers
 - Enable the gdrive timer only if you opted in via `.env`
 
-### Step 4 — Back up
+### Step 5 — Back up
 
 ```bash
 sudo gridbackup backup
@@ -281,6 +294,7 @@ sudo gridbackup drill                                # prove restorability
 | `gridbackup snapshots [profile]` | List snapshots |
 | `gridbackup check [profile]` | Verify repository integrity |
 | `gridbackup drill` | Non-interactive restore verification |
+| `gridbackup discover` | Read-only host inventory / pre-flight report |
 | `gridbackup status` | Enabled profiles, timers, snapshot counts, last runs |
 | `gridbackup version` | Agent version |
 
@@ -311,6 +325,7 @@ Lives at `/etc/resticprofile/.env` on the host (mode `600`).
 | `TEMPORARY_DUMP_DIR` | ✓ | Staging directory for database dumps (default `/var/tmp/backup_stage`) |
 | `ENABLE_GDRIVE` | optional | `true` enables the gdrive timer; explicit `false` always disables it |
 | `GDRIVE_REMOTE` / `GDRIVE_PATH` | optional | rclone remote name and Drive folder for the gdrive profile |
+| `ENABLE_AUDIT_BACKUP` | optional | `true` enables the independently-scheduled audit-local/audit-seafile secondary dataset (see [Audit backup setup](#audit-backup-secondary-dataset-setup)) |
 | `NODE_EXPORTER_TEXTFILE_DIR` | optional | Prometheus textfile collector directory for metrics |
 
 > [!TIP]
@@ -325,6 +340,8 @@ Lives at `/etc/resticprofile/.env` on the host (mode `600`).
 | `cloud` | `${REMOTE_S3_REPO}` | **None on host** — admin-side task | Opt-in; write-only credentials; structural check monthly |
 | `seafile` | `rclone:${SEAFILE_REMOTE}:${SEAFILE_PATH}` | 7 daily / 4 weekly / 2 monthly | Opt-in; enable library history (≥90 days) server-side as the deletion-recovery net |
 | `gdrive` | `rclone:${GDRIVE_REMOTE}:${GDRIVE_PATH}` | 7 daily / 4 weekly / 2 monthly | Opt-in via `.env` |
+| `audit-local` | `local:${LOCAL_REPO_PATH}` | 90 daily / 24 monthly | Opt-in secondary dataset (`ENABLE_AUDIT_BACKUP`); independent schedule from the profiles above |
+| `audit-seafile` | `rclone:${SEAFILE_REMOTE}:${SEAFILE_PATH}-audit` | 90 daily / 24 monthly | Opt-in; also requires seafile enabled |
 
 All remote profiles are **opt-in**: the installer only enables a remote's
 timers when its variables are set in `.env`.
@@ -352,6 +369,27 @@ gridbackup rp --name seafile init
 > library. rclone credentials cannot be made write-only, so the library's
 > version history is what lets you recover the repository if the account is
 > compromised or the repo is deleted by mistake.
+
+#### Audit backup (secondary dataset) setup
+
+`audit-local`/`audit-seafile` are a **second, independent backup task** —
+their own schedule (03:00/05:30, vs. the main system backup's 02:00/04:30)
+and their own retention (90 daily / 24 monthly by default), so bulky
+compliance/security data doesn't share the main dataset's short retention
+window or crowd its snapshot listing. Shipped pre-configured for a Wazuh SIEM
+manager's alert history and search index (`base-audit` in `profiles.yaml`);
+customize both the `source:` list and the `keep-daily`/`keep-monthly`
+integers directly in `profiles.yaml` for your environment — resticprofile
+does not expand `${VAR}` references inside numeric fields, so retention here
+is not `.env`-configurable, unlike everything else in this table.
+
+Enable with `ENABLE_AUDIT_BACKUP="true"` in `.env`, re-run
+`sudo ./install.sh`, then initialise:
+
+```bash
+gridbackup rp --name audit-local init
+gridbackup rp --name audit-seafile init   # only if seafile is also enabled
+```
 
 The `global` block sets `ionice-class: 2 / ionice-level: 6` and `nice: 10` so backup I/O never starves production workloads.
 
@@ -487,10 +525,14 @@ services:
 | `resticprofile-backup@cloud.timer` | S3 upload (opt-in) | Daily 04:00 |
 | `resticprofile-backup@seafile.timer` | Seafile upload (opt-in) | Daily 04:30 |
 | `resticprofile-backup@gdrive.timer` | Google Drive upload (opt-in) | Daily 05:00 |
+| `resticprofile-backup@audit-local.timer` | Audit dataset, local (opt-in) | Daily 03:00 |
+| `resticprofile-backup@audit-seafile.timer` | Audit dataset, Seafile (opt-in) | Daily 05:30 |
 | `resticprofile-check@.service` | Integrity-check template | — |
 | `resticprofile-check@local.timer` | 5% read-data verification | Weekly Sun 06:00 |
 | `resticprofile-check@cloud.timer` | Structural check (opt-in) | Monthly 1st 06:30 |
 | `resticprofile-check@seafile.timer` | Structural check (opt-in) | Monthly 1st 06:45 |
+| `resticprofile-check@audit-local.timer` | Structural check (opt-in) | Weekly Sun 06:15 |
+| `resticprofile-check@audit-seafile.timer` | Structural check (opt-in) | Monthly 1st 06:50 |
 
 All jobs run under `MemoryMax=2G`, `CPUQuota=40%`, and share the
 `/run/gridbackup.lock` flock — a long local run simply delays the cloud run
@@ -622,6 +664,16 @@ Restores the latest local snapshot to scratch, verifies content exists, and
 test-imports a discovered PostgreSQL dump into a throwaway container. Pings
 `HEALTHCHECKS_IO_URL_DRILL`. Schedule it monthly for continuous restore
 assurance.
+
+### Re-run discover after changes
+
+```bash
+sudo gridbackup discover
+```
+
+Not just a pre-install tool — re-run it any time the host's workload
+changes (new containers, a new native database, a growing data directory)
+to catch coverage gaps before they become a real restore surprise.
 
 ### Admin-side cloud retention
 

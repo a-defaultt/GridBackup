@@ -3,6 +3,43 @@
 All notable changes to GridBackup are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
+## [1.2.0] — 2026-07-17
+
+### Added
+- Finished wiring the previously dead `ENABLE_AUDIT_BACKUP` gate: `install.sh`
+  now generates and enables/disables `resticprofile-backup@audit-local`/
+  `@audit-seafile` timers (03:00/05:30) plus matching integrity-check timers
+  (audit-seafile additionally requires seafile itself to be enabled, since
+  it rides that remote). `gridbackup`/`restore.sh` now surface
+  audit-local/audit-seafile in `snapshots`/`check`/`status`/the restore
+  wizard via a new `all_profiles()`; the default no-arg `gridbackup backup`
+  sweep still excludes them since they run on their own independent
+  schedule (explicit `gridbackup backup audit-local` works).
+- **`gridbackup discover`**: a read-only, on-demand host inventory / pre-flight
+  report — automates the manual audit a new deployment otherwise needs by
+  hand. Reports host basics, disk/mount layout with nested-mount warnings,
+  Docker database discovery (labelled/protected vs. unlabelled-needs-a-decision
+  vs. informational, reusing pre-backup.sh's exact detection logic), native
+  (non-Docker) database services (flagged as unsupported), existing
+  cron/backup tooling already on the host, and a coverage-gap analysis
+  cross-referencing large directories against the active profiles.yaml's
+  declared sources. Runs both post-install (`gridbackup discover`) and
+  pre-install directly from a checkout (`sudo bash config/scripts/discover.sh`).
+  New `config/scripts/lib-common.sh` extracts the DB-image regex and
+  mount-guard source list out of `pre-backup.sh` so the enforcement path and
+  this new advisory path can never silently drift apart.
+
+### Fixed
+- **Audit-backup retention was silently non-functional.** The existing
+  `audit-local`/`audit-seafile` profiles used `${AUDIT_RETENTION_DAILY}`/
+  `${AUDIT_RETENTION_MONTHLY}` inside numeric `keep-daily`/`keep-monthly`
+  fields — verified that resticprofile does not expand `${VAR}` references
+  in numeric fields at all (confirmed via direct rendering: the literal,
+  unexpanded string was left in place). Retention is now hardcoded directly
+  in `profiles.yaml` (90 daily / 24 monthly), matching how every other
+  profile's retention — and this profile's own `source:` list — is already
+  customized directly in the YAML rather than via `.env`.
+
 ## [1.1.0] — 2026-07-10
 
 ### Added

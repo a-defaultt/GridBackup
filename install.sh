@@ -20,6 +20,9 @@
 #      integrity-check timers (weekly local, monthly cloud)
 #   7. Enables the gdrive (05:00) timer ONLY when opted in via .env
 #      (ENABLE_GDRIVE=true or a non-empty GDRIVE_REMOTE)
+#   8. Enables the audit-local (03:00) / audit-seafile (05:30) secondary
+#      dataset timers ONLY when opted in (ENABLE_AUDIT_BACKUP=true;
+#      audit-seafile additionally requires seafile to be enabled)
 #
 # Usage:
 #   sudo ./install.sh
@@ -67,6 +70,7 @@ fi
 GDRIVE_ENABLED=false
 SEAFILE_ENABLED=false
 CLOUD_ENABLED=false
+AUDIT_ENABLED=false
 if [ -n "$EFFECTIVE_ENV" ]; then
     GATE_VERDICTS=$(
         set -a
@@ -80,11 +84,13 @@ if [ -n "$EFFECTIVE_ENV" ]; then
         elif [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; then echo seafile
         fi
         if [ -n "${REMOTE_S3_REPO:-}" ]; then echo cloud; fi
+        if [ "${ENABLE_AUDIT_BACKUP:-}" = "true" ]; then echo audit; fi
         true
     )
     grep -qx gdrive  <<< "$GATE_VERDICTS" && GDRIVE_ENABLED=true
     grep -qx seafile <<< "$GATE_VERDICTS" && SEAFILE_ENABLED=true
     grep -qx cloud   <<< "$GATE_VERDICTS" && CLOUD_ENABLED=true
+    grep -qx audit   <<< "$GATE_VERDICTS" && AUDIT_ENABLED=true
 fi
 
 case "$(uname -m)" in
@@ -457,6 +463,15 @@ write_timer /etc/systemd/system/resticprofile-backup@seafile.timer \
 write_timer /etc/systemd/system/resticprofile-backup@gdrive.timer \
     "GridBackup Schedule (gdrive)"  "*-*-* 05:00:00"
 
+# Secondary "audit" dataset task — independent schedule from the main system
+# backup above, for bulky data with its own retention (e.g. a SIEM's alert
+# history). Opt-in via ENABLE_AUDIT_BACKUP; audit-seafile additionally
+# requires seafile itself to be enabled, since it rides that remote.
+write_timer /etc/systemd/system/resticprofile-backup@audit-local.timer \
+    "GridBackup Audit Schedule (local)"   "*-*-* 03:00:00"
+write_timer /etc/systemd/system/resticprofile-backup@audit-seafile.timer \
+    "GridBackup Audit Schedule (seafile)" "*-*-* 05:30:00"
+
 # Integrity-check timers: weekly for local, monthly for the remotes
 write_timer /etc/systemd/system/resticprofile-check@local.timer \
     "GridBackup Integrity Check (local)" "Sun *-*-* 06:00:00"
@@ -464,13 +479,17 @@ write_timer /etc/systemd/system/resticprofile-check@cloud.timer \
     "GridBackup Integrity Check (cloud)" "*-*-01 06:30:00"
 write_timer /etc/systemd/system/resticprofile-check@seafile.timer \
     "GridBackup Integrity Check (seafile)" "*-*-01 06:45:00"
+write_timer /etc/systemd/system/resticprofile-check@audit-local.timer \
+    "GridBackup Audit Integrity Check (local)" "Sun *-*-* 06:15:00"
+write_timer /etc/systemd/system/resticprofile-check@audit-seafile.timer \
+    "GridBackup Audit Integrity Check (seafile)" "*-*-01 06:50:00"
 
 # Restore drill: monthly, mid-month to stay clear of retention windows
 write_timer /etc/systemd/system/gridbackup-drill.timer \
     "GridBackup Restore Drill" "*-*-15 07:00:00"
 
-echo "  ✓ backup timers written (local 02:00, cloud 04:00, seafile 04:30, gdrive 05:00)"
-echo "  ✓ check timers written (local weekly Sun 06:00, remotes monthly)"
+echo "  ✓ backup timers written (local 02:00, audit-local 03:00, cloud 04:00, seafile 04:30, gdrive 05:00, audit-seafile 05:30)"
+echo "  ✓ check timers written (local weekly Sun 06:00, audit-local weekly Sun 06:15, remotes monthly)"
 echo "  ✓ drill timer written (monthly 15th 07:00)"
 
 systemctl daemon-reload
@@ -511,6 +530,28 @@ if $GDRIVE_ENABLED; then
 else
     disable_timer resticprofile-backup@gdrive.timer
     echo "  ○ gdrive timer disabled (set ENABLE_GDRIVE=true or GDRIVE_REMOTE in .env to opt in)"
+fi
+
+if $AUDIT_ENABLED; then
+    enable_timer resticprofile-backup@audit-local.timer
+    enable_timer resticprofile-check@audit-local.timer
+else
+    disable_timer resticprofile-backup@audit-local.timer
+    disable_timer resticprofile-check@audit-local.timer
+    echo "  ○ audit-local timers disabled (set ENABLE_AUDIT_BACKUP=true in .env to opt in)"
+fi
+
+if $AUDIT_ENABLED && $SEAFILE_ENABLED; then
+    enable_timer resticprofile-backup@audit-seafile.timer
+    enable_timer resticprofile-check@audit-seafile.timer
+else
+    disable_timer resticprofile-backup@audit-seafile.timer
+    disable_timer resticprofile-check@audit-seafile.timer
+    if $AUDIT_ENABLED; then
+        echo "  ○ audit-seafile timers disabled (also requires seafile enabled — audit-seafile rides that remote)"
+    else
+        echo "  ○ audit-seafile timers disabled (set ENABLE_AUDIT_BACKUP=true and enable seafile in .env to opt in)"
+    fi
 fi
 
 # =============================================================================

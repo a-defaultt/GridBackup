@@ -43,6 +43,11 @@ echo "[$(date +'%Y-%m-%d %H:%M:%S')] Starting pre-backup procedures..."
 NOTIFY="$(dirname "${BASH_SOURCE[0]}")/notify.sh"
 notify() { bash "$NOTIFY" "$1" "$2" "$3" || true; }
 
+# Shared constants (DB_IMAGE_REGEX, BACKUP_SOURCES) — also consumed by
+# discover.sh; kept in one place so the two can never silently drift apart.
+# shellcheck disable=SC1091
+source "$(dirname "${BASH_SOURCE[0]}")/lib-common.sh"
+
 # -----------------------------------------------------------------------------
 # 1. Host Infrastructure Safety Verification
 # -----------------------------------------------------------------------------
@@ -256,7 +261,7 @@ which is not a recognised engine. Skipping dump." >&2
 done
 
 # Image-signature scan for UNLABELLED database lookalikes (warn-only).
-DB_IMAGE_REGEX='(^|[/_.-])(postgres(ql)?|mysql|mariadb)([:@_.-]|$)'
+# DB_IMAGE_REGEX comes from lib-common.sh (sourced above).
 ALL_CONTAINERS=$(docker ps --format "{{.Names}}")
 
 for CONTAINER in $ALL_CONTAINERS; do
@@ -287,7 +292,7 @@ fi
 # The backup runs with one-file-system enabled, so any filesystem MOUNTED
 # BELOW a source path is silently skipped. Surface that loudly instead of
 # letting a data disk vanish from backups unnoticed.
-BACKUP_SOURCES=("/var/lib/docker/volumes" "/opt" "/etc")
+# BACKUP_SOURCES comes from lib-common.sh (sourced above).
 
 for SRC in "${BACKUP_SOURCES[@]}"; do
     [ -d "$SRC" ] || continue

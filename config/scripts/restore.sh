@@ -120,6 +120,21 @@ enabled_profiles() {
     true
 }
 
+# Secondary "audit" dataset profiles (independent schedule/retention — see
+# profiles.yaml's base-audit). Disaster recovery must be able to reach these.
+audit_profiles() {
+    if [ "${ENABLE_AUDIT_BACKUP:-}" = "true" ]; then
+        echo "audit-local"
+        if [ "${ENABLE_SEAFILE:-}" = "true" ] \
+            || { [ -z "${ENABLE_SEAFILE:-}" ] && [ -n "${SEAFILE_REMOTE:-}" ]; }; then
+            echo "audit-seafile"
+        fi
+    fi
+    true
+}
+
+all_profiles() { enabled_profiles; audit_profiles; }
+
 # Restart any containers we stopped, no matter how we exit.
 cleanup() {
     local c
@@ -432,16 +447,20 @@ run_interactive_wizard() {
     log "STEP" "GridBackup Interactive Recovery Wizard"
 
     # --- 1. Profile selection ------------------------------------------------
-    # Offer every profile whose destination is configured in .env
+    # Offer every profile whose destination is configured in .env, including
+    # the independently-scheduled audit dataset (disaster recovery must be
+    # able to reach it even though routine backups don't sweep it by default).
     local profiles=()
-    mapfile -t profiles < <(enabled_profiles)
+    mapfile -t profiles < <(all_profiles)
     local i
     for i in "${!profiles[@]}"; do
         case "${profiles[$i]}" in
-            local)   echo "  $((i + 1))) local    (on-disk repository — fastest)" ;;
-            cloud)   echo "  $((i + 1))) cloud    (S3 remote repository)" ;;
-            seafile) echo "  $((i + 1))) seafile  (Seafile remote via rclone)" ;;
-            gdrive)  echo "  $((i + 1))) gdrive   (Google Drive via rclone)" ;;
+            local)   echo "  $((i + 1))) local         (on-disk repository — fastest)" ;;
+            cloud)   echo "  $((i + 1))) cloud         (S3 remote repository)" ;;
+            seafile) echo "  $((i + 1))) seafile       (Seafile remote via rclone)" ;;
+            gdrive)  echo "  $((i + 1))) gdrive        (Google Drive via rclone)" ;;
+            audit-local)   echo "  $((i + 1))) audit-local   (secondary/audit dataset — on-disk repository)" ;;
+            audit-seafile) echo "  $((i + 1))) audit-seafile (secondary/audit dataset — Seafile remote)" ;;
         esac
     done
     local p_choice profile
