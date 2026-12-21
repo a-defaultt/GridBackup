@@ -106,12 +106,22 @@ sleep 1
 # 2. Fixtures: MinIO + labelled databases with seed data
 # -----------------------------------------------------------------------------
 say "Starting fixtures (MinIO, postgres, mariadb)"
+# Docker Hub no longer serves minio/minio. Build the loopback-only fixture
+# from the upstream RELEASE.2025-10-15T17-29-55Z commit, checked by Go's
+# module checksum database. Docker reuses this layer between local runs.
+docker build -t gridbackup-test-minio:9e49d5e7a648 - <<'DOCKERFILE'
+FROM golang:1.25-bookworm AS builder
+RUN CGO_ENABLED=0 go install github.com/minio/minio@v0.0.0-20251015172955-9e49d5e7a648
+FROM debian:bookworm-slim
+COPY --from=builder /go/bin/minio /usr/local/bin/minio
+ENTRYPOINT ["/usr/local/bin/minio"]
+DOCKERFILE
 # MinIO uses host networking on loopback: bridge-published ports can be
 # blackholed when a VPN (e.g. Tailscale subnet routes) claims the docker
 # subnets. Loopback traffic never leaves the host routing table.
 docker run -d --name itest-minio --network host \
     -e MINIO_ROOT_USER=itestkey -e MINIO_ROOT_PASSWORD=itestsecret123 \
-    minio/minio server --address "127.0.0.1:19000" /data >/dev/null
+    gridbackup-test-minio:9e49d5e7a648 server --console-address "127.0.0.1:19001" --address "127.0.0.1:19000" /data >/dev/null
 docker run -d --name itest-pg --label backup.db=postgres \
     -e POSTGRES_PASSWORD=test postgres:16 >/dev/null
 docker run -d --name itest-maria --label backup.db=mariadb \
