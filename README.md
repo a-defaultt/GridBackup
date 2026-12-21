@@ -1,6 +1,6 @@
-# GridBackup
+# ![GridBackup — Backup and recovery](assets/oscilloscope.svg)
 
-> **Enterprise-grade, host-native backup appliance powered by [Restic](https://restic.net) + [resticprofile](https://github.com/creativeprojects/resticprofile). Automated, secure, and production-ready from a single install command.**
+GridBackup runs scheduled local and remote backups directly on the host with [Restic](https://restic.net) and [resticprofile](https://github.com/creativeprojects/resticprofile). The recovery guide covers restoring individual files and rebuilding a machine from scratch.
 
 > [!TIP]
 > **New here? Start with [HOWTO.md](HOWTO.md)** — the operator's guide to
