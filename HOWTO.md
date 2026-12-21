@@ -2,8 +2,7 @@
 
 A practical, step-by-step guide to setting up, backing up, and restoring with
 GridBackup. Everything in this document has been executed for real — including
-a full bare-metal recovery of a production server. The [README](README.md) is
-the reference manual; this is the operator's guide.
+a full bare-metal recovery of a production server. The [documentation index](README.md#documentation) links to the technical reference.
 
 **The short version:**
 
@@ -227,10 +226,10 @@ GDRIVE_PATH="backups/myserver"
 
 ### 3.3 S3-compatible object store (strongest ransomware protection)
 
-The only destination that supports **write-only credentials**: the server can
-add backups but can never delete them, so stolen server credentials cannot
-destroy the vault. Create two keys (host key without delete permission, admin
-key kept off-server — sample policy in [README §3](README.md#3-security-model)), then:
+Keep the retention key off the host. Use a restricted key for routine reads
+and writes. A policy that omits deletes still allows writes to existing object
+keys. Review the [security model](docs/design.md#3-security-model) and test a restore
+before relying on the destination.
 
 ```bash
 REMOTE_S3_REPO="s3:s3.eu-central-003.backblazeb2.com/my-bucket"
@@ -238,8 +237,7 @@ AWS_ACCESS_KEY_ID="<host key>"
 AWS_SECRET_ACCESS_KEY="<host secret>"
 ```
 
-Retention/prune for this repo runs from a trusted admin machine (runbook in
-the README) — a prune "Access Denied" on the server is the design working.
+Run [retention](docs/operations.md#admin-side-cloud-retention) from a trusted admin machine — a prune "Access Denied" on the server is the design working.
 
 ### 3.4 Audit backup (secondary dataset, e.g. Wazuh/SIEM)
 
@@ -552,7 +550,7 @@ Snapshots are never deleted by the uninstaller — they stay restorable.
 | Remote backup fails once, then works | Remote server/line blip — the next scheduled run covers it. Investigate only if the healthcheck stays red. |
 | `Dump validation failed … completion marker missing` | The dump was truncated (container OOM, timeout). Raise `MAX_DB_DUMP_DURATION_MINUTES`, check `docker logs` of the DB. Treat as a real failure — that dump is not a backup. |
 | Backup aborts: storage below threshold | Free disk space, or prune: `sudo gridbackup rp --name local forget --prune`. Lowering the thresholds is the last resort. |
-| Cloud (S3) prune fails "Access Denied" | Expected — the host key is write-only. Retention runs from the admin machine. |
+| Cloud (S3) prune fails "Access Denied" | Expected — the example host key lacks delete permissions. Retention runs from the admin machine. |
 | `install.sh` checksum verification FAILED | Corrupted or tampered download. Re-run; if persistent, inspect your network path (TLS interception?). |
 | Restored service crash-loops with permission errors | Data-dir ownership — see [§7](#7-full-disaster-recovery--rebuilding-a-dead-server) |
 | ES in LXC: `error setting rlimit` | memlock override — see [§7](#7-full-disaster-recovery--rebuilding-a-dead-server) |
