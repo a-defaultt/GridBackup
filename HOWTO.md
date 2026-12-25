@@ -116,7 +116,7 @@ The values that matter, in order of importance:
 |---|---|
 | `RESTIC_PASSWORD` | Generate: `openssl rand -base64 48`. **Save it in your password manager BEFORE continuing.** |
 | `LOCAL_REPO_PATH` | Where local snapshots live, e.g. `/var/backups/gridbackup/local-restic-repo`. A separate disk is ideal; the same disk is acceptable (the remote copy covers disk loss). |
-| `CLIENT_NAME` / `HOST_IDENTIFIER` | Names used in alert messages, e.g. `Shopy-Science` / `cti-prod` |
+| `CLIENT_NAME` / `HOST_IDENTIFIER` | Names used in alert messages, e.g. `Acme-Corp` / `web-prod` |
 | `NOTIFY_WEBHOOK_URL` | ntfy.sh topic for push alerts — see [Monitoring](#5-monitoring--know-when-it-breaks) |
 | `HEALTHCHECKS_IO_URL` (+ per-profile) | Dead-man's-switch pings — see [Monitoring](#5-monitoring--know-when-it-breaks) |
 | Remote destination variables | See [next section](#3-configuring-remote-destinations) — enable at least one! |
